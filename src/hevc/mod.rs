@@ -704,12 +704,17 @@ impl VideoDecoder {
                 let active_rps = if let Some(ref inline) = slice_header.inline_short_term_rps {
                     inline
                 } else {
+                    // An index past the SPS's sets falls back to its first,
+                    // and an SPS with none can't be referred to at all.
                     let idx = slice_header.short_term_ref_pic_set_idx as usize;
-                    if idx < sps.short_term_rps.len() {
-                        &sps.short_term_rps[idx]
-                    } else {
-                        &sps.short_term_rps[0] // fallback
-                    }
+                    sps.short_term_rps
+                        .get(idx)
+                        .or(sps.short_term_rps.first())
+                        .ok_or_else(|| {
+                            at!(HevcError::InvalidBitstream(
+                                "slice refers to an SPS with no short-term RPS"
+                            ))
+                        })?
                 };
                 // Compute the set of POC values referenced by this picture
                 let mut ref_pocs = Vec::new();

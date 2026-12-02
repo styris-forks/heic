@@ -46,7 +46,7 @@ use regress::RegressionSuite;
 /// Pinned, not a floor-of-convenience: if a seed is deleted or a subdirectory
 /// stops being scanned, this test fails and says how many went missing. Bump
 /// it in the same commit that adds seeds.
-const TRACKED_SEEDS: usize = 35;
+const TRACKED_SEEDS: usize = 36;
 
 fn regression_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regression")
@@ -101,6 +101,13 @@ fn fuzz_regression() {
         // targets above do NOT cover it.
         .target("hevc_raw", |data| {
             let _ = heic::hevc::decode(data);
+        })
+        // Mirrors fuzz_targets/fuzz_hevc_video.rs: the stateful decoder runs
+        // inter prediction and the picture buffer, which stills never reach.
+        .target("hevc_video", |data| {
+            let mut decoder = heic::hevc::VideoDecoder::new(6);
+            let _ = decoder.decode_annex_b(data);
+            decoder.flush();
         })
         // Mirrors fuzz_targets/fuzz_probe.rs.
         .target("probe", |data| {

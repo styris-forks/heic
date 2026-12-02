@@ -18,6 +18,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ### Fixed
 
+- `VideoDecoder` refuses a non-IDR slice whose SPS has no short-term reference picture sets, where it indexed the first of an empty list and panicked. Found with `fuzz_hevc_video`. The fuzz regression suite now replays every seed through `VideoDecoder` too. Seed: `fuzz/regression/crash-video-empty-short-term-rps`.
+
 - `VideoDecoder` predicts 4:2:2 and 4:4:4 chroma in buffers as large as luma's. They held 1,024 samples, enough only for a 64×64 block's 4:2:0 chroma, so a valid x265 stream of a flat colour in 4:2:2 or 4:4:4 panicked on its first P frame. Found with `fuzz_hevc_video`. Still images were unaffected. Test: `inter_frames_decode_in_every_chroma_format`, with the streams in `testdata/video/`.
 
 - `ImageInfo` applies a clean aperture as the decode does, cropping only, so it reports the size the decode gives. A `clap` claiming 60,000×60,000 on a 1280×854 image was reported as 60,000×60,000, so a caller sizing its buffer from `ImageInfo` or `output_buffer_size` could be made to allocate about 14 GB for a tiny file. Test: `the_probe_reports_what_a_clean_aperture_crops_to`.
