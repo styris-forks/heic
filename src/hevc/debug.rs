@@ -256,16 +256,21 @@ impl CabacTracker {
 #[cfg(feature = "std")]
 static TRACKER: std::sync::Mutex<Option<CabacTracker>> = std::sync::Mutex::new(None);
 
-/// Initialize global tracker
+/// Initialize global tracker, only when `DEBUG_TRACE` will print it, so
+/// decodes never wait on its lock
 #[cfg(feature = "std")]
 pub fn init_tracker() {
-    *TRACKER.lock().unwrap() = Some(CabacTracker::new());
+    if super::ctu::DEBUG_TRACE {
+        *TRACKER.lock().unwrap() = Some(CabacTracker::new());
+    }
 }
 
 /// Record CTU start in global tracker
 #[cfg(feature = "std")]
 pub fn track_ctu_start(ctu_idx: u32, byte_pos: usize) {
-    if let Some(tracker) = TRACKER.lock().unwrap().as_mut() {
+    if super::ctu::DEBUG_TRACE
+        && let Some(tracker) = TRACKER.lock().unwrap().as_mut()
+    {
         tracker.record_ctu_start(ctu_idx, byte_pos);
     }
 }
@@ -273,7 +278,9 @@ pub fn track_ctu_start(ctu_idx: u32, byte_pos: usize) {
 /// Record large coefficient in global tracker
 #[cfg(feature = "std")]
 pub fn track_large_coeff(byte_pos: usize) {
-    if let Some(tracker) = TRACKER.lock().unwrap().as_mut() {
+    if super::ctu::DEBUG_TRACE
+        && let Some(tracker) = TRACKER.lock().unwrap().as_mut()
+    {
         tracker.record_large_coeff(byte_pos);
     }
 }
@@ -311,5 +318,22 @@ mod tests {
 
         assert_eq!(coeff_checksum(&coeffs1, 2), coeff_checksum(&coeffs2, 2));
         assert_ne!(coeff_checksum(&coeffs1, 2), coeff_checksum(&coeffs3, 2));
+    }
+
+    /// Decoding leaves the tracker and the syntax element counter alone, so
+    /// tiles decoded at once don't contend for them.
+    #[cfg(feature = "std")]
+    #[test]
+    fn decoding_leaves_the_debug_state_alone() {
+        use core::sync::atomic::Ordering::Relaxed;
+        let example: &[u8] = include_bytes!("../../testdata/libheif-examples/example.heic");
+        let counted = super::super::ctu::SE_COUNTER.load(Relaxed);
+        drop(
+            crate::DecoderConfig::new()
+                .decode(example, crate::PixelLayout::Rgb8)
+                .unwrap(),
+        );
+        assert_eq!(super::super::ctu::SE_COUNTER.load(Relaxed), counted);
+        assert!(TRACKER.lock().unwrap().is_none(), "the tracker was started");
     }
 }

@@ -10,8 +10,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Set to true to enable verbose debug tracing to stderr
-const DEBUG_TRACE: bool = false;
+/// Set to true to enable verbose debug tracing to stderr, and the CABAC
+/// tracker it summarises
+pub(super) const DEBUG_TRACE: bool = false;
 
 /// Set to true to enable WPP-specific debug tracing
 #[allow(dead_code)]
@@ -74,6 +75,9 @@ pub const SE_TRACE_LIMIT: u32 = 0;
 /// Set SE_TRACE_LIMIT > 0 to enable tracing.
 #[allow(clippy::absurd_extreme_comparisons)]
 fn se_trace(name: &str, val: i64, cabac: &CabacDecoder) {
+    if SE_TRACE_LIMIT == 0 {
+        return;
+    }
     let num = SE_COUNTER.fetch_add(1, Ordering::Relaxed);
     if num < SE_TRACE_LIMIT {
         #[cfg(feature = "std")]
@@ -1693,7 +1697,7 @@ impl<'a> SliceContext<'a> {
         let part_mode = if pred_mode == PredMode::Intra {
             if log2_cb_size == self.sps.log2_min_cb_size() {
                 let pm = self.decode_part_mode(pred_mode, log2_cb_size)?;
-                if pm == PartMode::PartNxN {
+                if DEBUG_TRACE && pm == PartMode::PartNxN {
                     static NXN_COUNT: core::sync::atomic::AtomicU32 =
                         core::sync::atomic::AtomicU32::new(0);
                     let count = NXN_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

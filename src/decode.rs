@@ -114,9 +114,9 @@ use rayon::prelude::*;
 /// Decode a collection of tile data in parallel or sequentially depending on
 /// `max_threads` and the `parallel` feature.
 ///
-/// When `parallel` is enabled and `max_threads != Some(1)`, uses rayon
-/// parallelism scoped to the requested thread count. Otherwise falls back
-/// to sequential iteration.
+/// When `parallel` is enabled and `max_threads != Some(1)`, decodes on the
+/// caller's rayon pool, at most `max_threads` tiles at once ([`par_map`]).
+/// Otherwise falls back to sequential iteration.
 ///
 /// `stop` is forwarded into each tile's HEVC decode, so cancellation is
 /// observed at tile entry *and* inside the per-CTU loop
@@ -134,37 +134,31 @@ fn decode_tiles_parallel(
     stop: &dyn Stop,
     limits: &Limits,
 ) -> Result<Vec<Frame>> {
-    let decode_tile = |tile_data: &Cow<'_, [u8]>| {
+    par_map(tile_data_list, max_threads, |tile_data| {
         crate::hevc::decode_with_config_limited(tile_config, tile_data, stop, limits).at()
-    };
+    })
+}
+
+/// Runs `f` on every item on the caller's rayon pool (the global one, unless
+/// it's called from another), with at most `max_threads` items at once.
+/// `max_threads` splits the items into that many runs rather than building a
+/// pool of that size, which would spawn its threads on every decode.
+#[cfg(feature = "parallel")]
+fn par_map<T: Sync, R: Send>(
+    items: &[T],
+    max_threads: Option<usize>,
+    f: impl Fn(&T) -> Result<R> + Sync + Send,
+) -> Result<Vec<R>> {
     match max_threads {
-        Some(1) => {
-            // Forced single-threaded
-            tile_data_list
-                .iter()
-                .map(decode_tile)
-                .collect::<Result<_>>()
-        }
+        Some(1) => items.iter().map(f).collect(),
         Some(n) if n > 1 => {
-            // Limited thread pool
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
-                .build()
-                .map_err(|_| at!(HeicError::InvalidData("failed to create thread pool")))?;
-            pool.install(|| {
-                tile_data_list
-                    .par_iter()
-                    .map(decode_tile)
-                    .collect::<Result<_>>()
-            })
+            let runs: Vec<Vec<R>> = items
+                .par_chunks(items.len().div_ceil(n).max(1))
+                .map(|run| run.iter().map(&f).collect::<Result<_>>())
+                .collect::<Result<_>>()?;
+            Ok(runs.into_iter().flatten().collect())
         }
-        _ => {
-            // Unlimited: use global rayon pool
-            tile_data_list
-                .par_iter()
-                .map(decode_tile)
-                .collect::<Result<_>>()
-        }
+        _ => items.par_iter().map(f).collect(),
     }
 }
 
@@ -2816,6 +2810,37 @@ pub(crate) fn decode_matte(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `max_threads` caps how much runs at once on the caller's rayon pool,
+    /// rather than building a pool of that size for every decode.
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn max_threads_caps_work_on_the_callers_pool() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let pool = rayon::current_num_threads();
+        let cap = if pool == 2 { 3 } else { 2 };
+        let (running, most, elsewhere) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+            AtomicBool::new(false),
+        );
+        let items: Vec<u32> = (0..32).collect();
+        let out = par_map(&items, Some(cap), |&i| {
+            elsewhere.fetch_or(rayon::current_num_threads() != pool, SeqCst);
+            most.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(core::time::Duration::from_millis(2));
+            running.fetch_sub(1, SeqCst);
+            Ok(i * 2)
+        })
+        .unwrap();
+        assert_eq!(out, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+        assert!(!elsewhere.load(SeqCst), "it ran on a pool of its own");
+        assert!(
+            most.load(SeqCst) <= cap,
+            "{} ran at once",
+            most.load(SeqCst)
+        );
+    }
 
     /// Once a decode returns, its budget holds exactly what its frame does,
     /// and nothing once the frame is dropped, so every other charge was
