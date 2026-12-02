@@ -932,6 +932,13 @@ fn parse_iloc_inner(
                 "extent count per item exceeds limit"
             )));
         }
+        // Extents that take no bytes can only all say the same thing, and
+        // listing them would cost memory the file never paid for.
+        if extent_count > 1 && offset_size == 0 && length_size == 0 && index_size == 0 {
+            return Err(at!(HeicError::InvalidContainer(
+                "iloc extents take no bytes"
+            )));
+        }
 
         let mut extents = Vec::new();
         if store {

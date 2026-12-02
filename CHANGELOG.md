@@ -26,6 +26,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 - A slice that starts on CTBs an earlier slice of its picture decoded is refused, so a slice can't restart the picture, go back over it, or follow a complete one. Every slice was decoded into the same frame with fresh maps and a whole-frame deblock and SAO, so 40 copies of a 35-byte slice in a file declaring 8192×8192 took 1.33 s, and now fail at the second in 67 ms. Pictures whose slices go forward decode as before, including the still path and `VideoDecoder`. Tests: `tests/slices.rs`, with a four-slice x265 still in `testdata/slices/`.
 
+- An `iloc` item with more than one extent, when its extents take no bytes in the file, is refused. Parsing listed every one of them before any limit applied, so 65,535 items of 1,024 empty extents in a 0.5 MiB box allocated 1,027 MiB and parsed. Test: `extents_that_take_no_bytes_are_refused`.
+
 - ICC is now the color authority when a `prof` box and `nclx` are both present, matching zenavif and every color-managed reader measured. `nclx` stays available for the matrix and range.
 
 ### Changed

@@ -1325,3 +1325,30 @@ fn item_lookups_borrow_their_properties() {
         mib(many.saturating_sub(one))
     );
 }
+
+/// An `iloc` whose extents take no bytes, 65,535 items of 1,024 extents each
+/// in half a megabyte, would list a gigabyte of them while it's parsed, so
+/// it's refused instead.
+#[test]
+fn extents_that_take_no_bytes_are_refused() {
+    let _s = serial();
+    let items = 65_535u16;
+    let mut iloc = vec![0, 0];
+    iloc.extend_from_slice(&items.to_be_bytes());
+    for id in 1..=items {
+        iloc.extend_from_slice(&id.to_be_bytes());
+        iloc.extend_from_slice(&[0, 0, 0, 0]);
+        iloc.extend_from_slice(&1024u16.to_be_bytes());
+    }
+    let pitm = full(b"pitm", 0, 0, &1u16.to_be_bytes());
+    let meta = full(b"meta", 0, 0, &[pitm, full(b"iloc", 1, 0, &iloc)].concat());
+    let file = [bx(b"ftyp", b"heic\0\0\0\0mif1heic"), meta].concat();
+    let (out, peak) = measure(|| heif::parse(&file, &Unstoppable).map(|_| ()));
+    assert!(
+        out.is_err() && peak < 16 * MIB,
+        "a {} iloc parsed to {:?}, peak {}",
+        mib(file.len()),
+        out.map_err(|e| e.error().to_string()),
+        mib(peak)
+    );
+}
