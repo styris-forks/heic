@@ -1034,14 +1034,31 @@ impl heic::RowSink for Preallocated {
 /// Buffers the caller passes in are made beforehand, as the budget doesn't
 /// count them.
 fn decode_by(path: &str, file: &[u8], limits: &Limits) -> (String, usize) {
+    decode_on(None, path, file, limits)
+}
+
+/// [`decode_by`] with a grid's tiles decoded one at a time, so its peak is
+/// the same on every run and can be compared with another decode's.
+fn decode_alone(path: &str, file: &[u8], limits: &Limits) -> (String, usize) {
+    decode_on(Some(1), path, file, limits)
+}
+
+fn decode_on(threads: Option<usize>, path: &str, file: &[u8], limits: &Limits) -> (String, usize) {
     let info = heic::ImageInfo::from_bytes(file).unwrap();
     let mut buf = vec![0u8; info.width as usize * info.height as usize * 4];
     let mut sink = Preallocated(buf.clone());
+    let request = || {
+        let request = request(file, limits);
+        match threads {
+            Some(n) => request.with_max_threads(n),
+            None => request,
+        }
+    };
     measure(|| match path {
-        "decode" => describe(&request(file, limits).decode()),
-        "decode_into" => describe(&request(file, limits).decode_into(&mut buf)),
-        "decode_rows" => describe(&request(file, limits).decode_rows(&mut sink)),
-        _ => describe(&decode_yuv(file, limits)),
+        "decode" => describe(&request().decode()),
+        "decode_into" => describe(&request().decode_into(&mut buf)),
+        "decode_rows" => describe(&request().decode_rows(&mut sink)),
+        _ => describe(&request().decode_yuv()),
     })
 }
 
@@ -1478,8 +1495,8 @@ fn rows_are_written_straight_into_the_sink() {
     let file = grid_of(&t, 3, 3, vec![], true);
     let mut unlimited = Limits::default();
     unlimited.max_memory_bytes = None;
-    let (into, into_peak) = decode_by("decode_into", &file, &unlimited);
-    let (rows, rows_peak) = decode_by("decode_rows", &file, &unlimited);
+    let (into, into_peak) = decode_alone("decode_into", &file, &unlimited);
+    let (rows, rows_peak) = decode_alone("decode_rows", &file, &unlimited);
     assert!(
         into == "Ok" && rows == "Ok" && rows_peak <= into_peak + UNCOUNTED,
         "decode_into: {into}, peak {}, decode_rows: {rows}, peak {}",
@@ -1489,7 +1506,8 @@ fn rows_are_written_straight_into_the_sink() {
 }
 
 /// A rotation or mirror turns the frame a plane at a time, holding the frame
-/// and one new plane rather than two whole frames.
+/// and one new plane rather than two whole frames. Tiles decode one at a
+/// time, so the peaks don't depend on how a row's tiles overlap.
 #[test]
 fn orientation_turns_a_plane_at_a_time() {
     let _s = serial();
@@ -1498,11 +1516,8 @@ fn orientation_turns_a_plane_at_a_time() {
     unlimited.max_memory_bytes = None;
     let (rows, cols) = (3, 3);
     let (w, h) = (t.width * cols, t.height * rows);
-    let (_, upright) = decode_by(
-        "decode_yuv",
-        &grid_of(&t, rows, cols, vec![], false),
-        &unlimited,
-    );
+    let yuv = |file: &[u8]| decode_alone("decode_yuv", file, &unlimited);
+    let (_, upright) = yuv(&grid_of(&t, rows, cols, vec![], false));
     let turning = frame_bytes(w, h) + w as usize * h as usize * 2;
     let mut failures = Vec::new();
     for (name, prop) in [
@@ -1511,17 +1526,14 @@ fn orientation_turns_a_plane_at_a_time() {
         ("270°", irot(1)),
         ("mirrored", bx(b"imir", &[1])),
     ] {
-        let file = grid_of(&t, rows, cols, vec![prop], false);
-        for path in ["decode_yuv", "decode_into"] {
-            let (out, peak) = decode_by(path, &file, &unlimited);
-            if out != "Ok" || peak > upright.max(turning) + UNCOUNTED {
-                failures.push(format!(
-                    "{name} through {path}: {out}, peak {}, upright {}, frame and a plane {}",
-                    mib(peak),
-                    mib(upright),
-                    mib(turning)
-                ));
-            }
+        let (out, peak) = yuv(&grid_of(&t, rows, cols, vec![prop], false));
+        if out != "Ok" || peak > upright.max(turning) + UNCOUNTED {
+            failures.push(format!(
+                "{name}: {out}, peak {}, upright {}, frame and a plane {}",
+                mib(peak),
+                mib(upright),
+                mib(turning)
+            ));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -1550,7 +1562,7 @@ fn transformed_grids_stream_into_the_callers_buffer() {
     unlimited.max_memory_bytes = None;
     let (rows, cols) = (3, 3);
     let (w, h) = (t.width * cols, t.height * rows);
-    let (_, upright) = decode_by(
+    let (_, upright) = decode_alone(
         "decode_into",
         &grid_of(&t, rows, cols, vec![], false),
         &unlimited,
@@ -1571,7 +1583,7 @@ fn transformed_grids_stream_into_the_callers_buffer() {
     let mut failures = Vec::new();
     for (name, props) in cases {
         let file = grid_of(&t, rows, cols, props, false);
-        let (out, peak) = decode_by("decode_into", &file, &unlimited);
+        let (out, peak) = decode_alone("decode_into", &file, &unlimited);
         if out != "Ok" || peak > upright + tile_pixels + UNCOUNTED {
             failures.push(format!(
                 "{name}: {out}, peak {}, upright {}",
@@ -1617,8 +1629,8 @@ fn decode_streams_a_grid_into_its_output() {
     let mut failures = Vec::new();
     for (name, props) in [("upright", vec![]), ("rotated", vec![irot(1)])] {
         let file = grid_of(&t, rows, cols, props, false);
-        let (_, streamed) = decode_by("decode_into", &file, &unlimited);
-        let (out, peak) = decode_by("decode", &file, &unlimited);
+        let (_, streamed) = decode_alone("decode_into", &file, &unlimited);
+        let (out, peak) = decode_alone("decode", &file, &unlimited);
         if out != "Ok" || peak > output + streamed + tile_pixels + UNCOUNTED {
             failures.push(format!(
                 "{name}: {out}, peak {}, output {} and decode_into {}",
