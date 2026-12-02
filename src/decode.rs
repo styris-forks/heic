@@ -1598,7 +1598,8 @@ fn blit_tile_to_grid(
 /// are applied, worked out without turning anything: output
 /// `x = x[0] * gx + x[1] * gy + x[2]`, and likewise `y`, for grid sample
 /// `(gx, gy)`. Samples landing outside `width`×`height` are cropped away.
-struct Placement {
+#[derive(Clone, Copy)]
+pub(crate) struct Placement {
     x: [i64; 3],
     y: [i64; 3],
     width: u32,
@@ -1610,7 +1611,12 @@ struct Placement {
 impl Placement {
     /// Where `item`'s transforms take the samples of a `width`×`height` grid,
     /// as [`decode_item`] applies them.
-    fn of(item: &heif::Item, width: u32, height: u32, apply_orientation: bool) -> Result<Self> {
+    pub(crate) fn of(
+        item: &heif::Item,
+        width: u32,
+        height: u32,
+        apply_orientation: bool,
+    ) -> Result<Self> {
         // A frame with no planes, to follow its size and crop through.
         let mut shape =
             crate::hevc::DecodedFrame::with_params(1, 1, 8, 0).map_err(crate::error::at_core)?;
@@ -1648,11 +1654,6 @@ impl Placement {
         })
     }
 
-    /// Whether every sample of a `width`×`height` grid stays where it is.
-    fn is_upright(&self, width: u32, height: u32) -> bool {
-        self.x == [1, 0, 0] && self.y == [0, 1, 0] && (self.width, self.height) == (width, height)
-    }
-
     /// Whether samples keep their order and only move, as when the grid is
     /// cropped but not turned.
     fn keeps_order(&self) -> bool {
@@ -1663,7 +1664,9 @@ impl Placement {
     /// the pixels converting the whole grid would, once placed. Subsampled
     /// chroma lines up only when the tiles start on even samples, and a
     /// turn keeps it lined up only when the grid's sides are even too.
-    fn converts_exactly(&self, grid: &Grid<'_>, chroma_format: u8) -> bool {
+    /// Turning 4:2:2 turns its chroma planes as if they were still 4:2:2,
+    /// which tiles converted on their own can't match.
+    pub(crate) fn converts_exactly(&self, grid: &Grid<'_>, chroma_format: u8) -> bool {
         let even = |n: u32| n.is_multiple_of(2);
         match chroma_format {
             0 | 3 => true,
@@ -1672,7 +1675,18 @@ impl Placement {
                     && even(grid.tile_height)
                     && (!self.turned || (even(grid.width) && even(grid.height)))
             }
+            2 => even(grid.tile_width) && !self.turned,
             _ => false,
+        }
+    }
+
+    /// This placement into a strip of the output `height` rows tall,
+    /// starting at row `y`.
+    pub(crate) fn strip(&self, y: u32, height: u32) -> Self {
+        Self {
+            y: [self.y[0], self.y[1], self.y[2] - i64::from(y)],
+            height,
+            ..*self
         }
     }
 
@@ -1688,10 +1702,50 @@ impl Placement {
     }
 }
 
+/// The colour and depth [`decode_grid`] converts a whole grid with, for its
+/// tiles to be converted with on their own: the grid's own colour if its
+/// `nclx` gives one, else the first tile's.
+pub(crate) struct GridColor {
+    color: Option<(bool, u8)>,
+    bit_depth: u8,
+}
+
+impl GridColor {
+    pub(crate) fn of(
+        container: &heif::HeifContainer<'_>,
+        grid: &heif::Item,
+        tile_config: &heif::HevcDecoderConfig,
+    ) -> Self {
+        let color = match container.item_nclx(grid.id) {
+            Some(ColorInfo::Nclx {
+                full_range,
+                matrix_coefficients,
+                ..
+            }) => Some((*full_range, *matrix_coefficients as u8)),
+            _ => None,
+        };
+        Self {
+            color,
+            bit_depth: tile_config.bit_depth_luma_minus8 + 8,
+        }
+    }
+
+    /// Gives `tile` the grid's colour and depth, taking the colour from
+    /// `tile` if it's the first and the grid has none of its own.
+    pub(crate) fn give(&mut self, tile: &mut crate::hevc::DecodedFrame) {
+        let (full_range, matrix_coeffs) = *self
+            .color
+            .get_or_insert((tile.full_range, tile.matrix_coeffs));
+        tile.full_range = full_range;
+        tile.matrix_coeffs = matrix_coeffs;
+        tile.bit_depth = self.bit_depth;
+    }
+}
+
 /// Converts the visible `copy_w`×`copy_h` of `tile`, which starts at
 /// `(dst_x, dst_y)` in its grid, exactly as the whole grid would be
 /// converted, and puts each pixel where `placement` takes it in `output`.
-fn place_tile(
+pub(crate) fn place_tile(
     tile: &mut crate::hevc::DecodedFrame,
     (dst_x, dst_y): (u32, u32),
     (copy_w, copy_h): (u32, u32),
@@ -1700,39 +1754,42 @@ fn place_tile(
     output: &mut [u8],
     limits: &Limits,
 ) -> Result<()> {
-    tile.crop_right = tile
-        .width
-        .saturating_sub(tile.crop_left)
-        .saturating_sub(copy_w);
-    tile.crop_bottom = tile
-        .height
-        .saturating_sub(tile.crop_top)
-        .saturating_sub(copy_h);
     let bpp = layout.bytes_per_pixel();
+    let width = placement.width as usize;
+    let (left, top) = (tile.crop_left, tile.crop_top);
+    if placement.keeps_order() {
+        // Each row only moves, so whatever of it isn't cropped away is
+        // converted straight into the output, one row at a time.
+        let start = i64::from(dst_x) + placement.x[2];
+        let first = (-start).clamp(0, i64::from(copy_w));
+        let end = (i64::from(placement.width) - start).clamp(first, i64::from(copy_w));
+        if first == end {
+            return Ok(());
+        }
+        tile.crop_left = left + first as u32;
+        tile.crop_right = tile.width.saturating_sub(left + end as u32);
+        for ty in 0..copy_h {
+            let y = i64::from(dst_y + ty) + placement.y[2];
+            if y < 0 || y >= i64::from(placement.height) {
+                continue;
+            }
+            tile.crop_top = top + ty;
+            tile.crop_bottom = tile.height.saturating_sub(top + ty + 1);
+            let to = (y as usize * width + (start + first) as usize) * bpp;
+            let len = (end - first) as usize * bpp;
+            write_layout(tile, layout, &mut output[to..to + len]);
+        }
+        return Ok(());
+    }
+    // Turned, each pixel goes somewhere else, so the tile is converted into
+    // a buffer of its own first.
+    tile.crop_right = tile.width.saturating_sub(left).saturating_sub(copy_w);
+    tile.crop_bottom = tile.height.saturating_sub(top).saturating_sub(copy_h);
     let len = copy_w as usize * copy_h as usize * bpp;
     let _charge = limits.budget.charge(len as u64)?;
     let mut pixels: Vec<u8> = crate::try_with_capacity(len)?;
     pixels.resize(len, 0);
     write_layout(tile, layout, &mut pixels);
-    let width = placement.width as usize;
-    if placement.keeps_order() {
-        // Each row only moves, so whatever of it isn't cropped away is
-        // copied whole.
-        let left = i64::from(dst_x) + placement.x[2];
-        let first = (-left).clamp(0, i64::from(copy_w));
-        let end = (i64::from(placement.width) - left).clamp(first, i64::from(copy_w));
-        for ty in 0..copy_h {
-            let y = i64::from(dst_y + ty) + placement.y[2];
-            if y < 0 || y >= i64::from(placement.height) || first == end {
-                continue;
-            }
-            let from = (ty as usize * copy_w as usize + first as usize) * bpp;
-            let to = (y as usize * width + (left + first) as usize) * bpp;
-            let len = (end - first) as usize * bpp;
-            output[to..to + len].copy_from_slice(&pixels[from..from + len]);
-        }
-        return Ok(());
-    }
     for ty in 0..copy_h {
         for tx in 0..copy_w {
             let Some((x, y)) = placement.place(dst_x + tx, dst_y + ty) else {
@@ -1756,14 +1813,14 @@ pub(crate) enum GridOutput<'a> {
 }
 
 /// Try to decode a grid image directly into an RGB output buffer,
-/// bypassing intermediate full-frame YCbCr assembly. A grid that's rotated,
-/// mirrored or cropped has each tile converted on its own and its pixels
-/// put where the grid's transforms take them.
+/// bypassing intermediate full-frame YCbCr assembly. Each tile is converted
+/// on its own and its pixels put where the grid's transforms, if any, take
+/// them.
 ///
 /// Returns `Ok(None)` if the image is not eligible for streaming (not a
-/// grid, has alpha, or is transformed with chroma whose tiles can't be
-/// converted on their own exactly). Returns `Ok(Some((w, h)))` on success
-/// with the streaming path.
+/// grid, has alpha, or has chroma whose tiles can't be converted on their
+/// own exactly). Returns `Ok(Some((w, h)))` on success with the streaming
+/// path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_decode_grid_streaming(
     data: &[u8],
@@ -1808,11 +1865,9 @@ pub(crate) fn try_decode_grid_streaming(
         None => return Ok(None),
     };
     let placement = Placement::of(&primary_item, grid.width, grid.height, apply_orientation)?;
-    // An output of heic's own is converted tile by tile exactly as the whole
-    // grid would be, so `decode` gives the same bytes whichever way it goes.
-    let own = matches!(output, GridOutput::Own(_));
-    let placed = own || !placement.is_upright(grid.width, grid.height);
-    if placed && !placement.converts_exactly(&grid, tile_config.chroma_format) {
+    // Each tile is converted on its own exactly as the whole grid would be,
+    // so every path gives `decode_grid`'s bytes, or the grid isn't streamed.
+    if !placement.converts_exactly(&grid, tile_config.chroma_format) {
         return Ok(None);
     }
 
@@ -1835,13 +1890,14 @@ pub(crate) fn try_decode_grid_streaming(
         }));
     }
 
-    // Only the tile data, the pixels of a tile being placed, and an output
-    // of heic's own are held alongside the tiles.
-    let placing = if placed {
-        u64::from(tile_width) * u64::from(tile_height) * bpp as u64
-    } else {
+    // Only the tile data, the pixels of a turned tile being placed, and an
+    // output of heic's own are held alongside the tiles.
+    let placing = if placement.keeps_order() {
         0
+    } else {
+        u64::from(tile_width) * u64::from(tile_height) * bpp as u64
     };
+    let own = matches!(output, GridOutput::Own(_));
     let held = placing + if own { required as u64 } else { 0 };
     let tile_limits = grid.tile_limits(limits, held)?;
     let output: &mut [u8] = match output {
@@ -1853,20 +1909,7 @@ pub(crate) fn try_decode_grid_streaming(
             slot.insert(Metered::new(buf, charge)).as_mut_slice()
         }
     };
-
-    // Determine color conversion overrides from grid item's colr nclx
-    let color_override = match container.item_nclx(primary_item.id) {
-        Some(ColorInfo::Nclx {
-            full_range,
-            matrix_coefficients,
-            ..
-        }) => Some((*full_range, *matrix_coefficients as u8)),
-        _ => None,
-    };
-    // A placed grid is converted with the colour and depth `decode_grid`
-    // gives the whole grid: the first tile's, unless the grid has its own.
-    let mut grid_color = color_override;
-    let grid_bit_depth = tile_config.bit_depth_luma_minus8 + 8;
+    let mut color = GridColor::of(&container, &primary_item, tile_config);
 
     // Collect tile data
     check_stop(stop)?;
@@ -1875,37 +1918,22 @@ pub(crate) fn try_decode_grid_streaming(
     // Each tile is color-converted straight into the output, then dropped.
     let mut put = |index: usize, mut tile: Frame| -> Result<()> {
         let (col, row) = ((index % cols) as u32, (index / cols) as u32);
-        if placed {
-            let (full_range, matrix_coeffs) =
-                *grid_color.get_or_insert((tile.full_range, tile.matrix_coeffs));
-            tile.full_range = full_range;
-            tile.matrix_coeffs = matrix_coeffs;
-            tile.bit_depth = grid_bit_depth;
-        } else if let Some((full_range, matrix_coeffs)) = color_override {
-            tile.full_range = full_range;
-            tile.matrix_coeffs = matrix_coeffs;
-        }
+        color.give(&mut tile);
         let (Some((dst_x, copy_w)), Some((dst_y, copy_h))) = (
             tile_span(col, tile_width, tile.cropped_width(), grid.width),
             tile_span(row, tile_height, tile.cropped_height(), grid.height),
         ) else {
             return Ok(());
         };
-        if placed {
-            return place_tile(
-                &mut tile,
-                (dst_x, dst_y),
-                (copy_w, copy_h),
-                layout,
-                &placement,
-                output,
-                limits,
-            );
-        }
-        convert_tile_to_output(
-            &tile, output, layout, dst_x, dst_y, copy_w, copy_h, grid.width,
-        );
-        Ok(())
+        place_tile(
+            &mut tile,
+            (dst_x, dst_y),
+            (copy_w, copy_h),
+            layout,
+            &placement,
+            output,
+            limits,
+        )
     };
 
     #[cfg(feature = "parallel")]
@@ -1997,24 +2025,19 @@ pub(crate) fn try_decode_grid_to_sink(
         Some(config) => config,
         None => return Ok(None),
     };
+    // Each tile is converted on its own exactly as the whole grid would be.
+    let upright = Placement::of(&primary_item, output_width, output_height, true)?;
+    if !upright.converts_exactly(&grid, tile_config.chroma_format) {
+        return Ok(None);
+    }
+    let bpp = layout.bytes_per_pixel();
     // The strips are the sink's, so only the tile data is held alongside.
     let tile_limits = grid.tile_limits(limits, 0)?;
-
-    // Determine color conversion overrides from grid item's colr nclx
-    let color_override = match container.item_nclx(primary_item.id) {
-        Some(ColorInfo::Nclx {
-            full_range,
-            matrix_coefficients,
-            ..
-        }) => Some((*full_range, *matrix_coefficients as u8)),
-        _ => None,
-    };
+    let mut color = GridColor::of(&container, &primary_item, tile_config);
 
     // Collect tile data
     check_stop(stop)?;
     let tile_data_list = grid.tile_data(&container, limits)?;
-
-    let bpp = layout.bytes_per_pixel();
 
     // Stream tile-rows: decode one row at a time, write to sink, drop
     for row in 0..rows {
@@ -2032,6 +2055,13 @@ pub(crate) fn try_decode_grid_to_sink(
         let y_offset = row * tile_height;
         let min_bytes = output_width as usize * strip_h as usize * bpp;
         let strip_buf = sink.try_demand(y_offset, strip_h, min_bytes)?;
+        if strip_buf.len() < min_bytes {
+            return Err(at!(HeicError::BufferTooSmall {
+                required: min_bytes,
+                actual: strip_buf.len(),
+            }));
+        }
+        let strip = upright.strip(y_offset, strip_h);
 
         // Decode tiles for this row
         #[cfg(feature = "parallel")]
@@ -2064,10 +2094,7 @@ pub(crate) fn try_decode_grid_to_sink(
 
         // Color-convert each tile directly into the strip buffer
         for (col, mut tile_frame) in row_tiles.into_iter().enumerate() {
-            if let Some((fr, mc)) = color_override {
-                tile_frame.full_range = fr;
-                tile_frame.matrix_coeffs = mc;
-            }
+            color.give(&mut tile_frame);
             let Some((dst_x, copy_w)) = tile_span(
                 col as u32,
                 tile_width,
@@ -2077,160 +2104,19 @@ pub(crate) fn try_decode_grid_to_sink(
                 continue;
             };
             let copy_h = tile_frame.cropped_height().min(strip_h);
-
-            // Write into the strip buffer (y=0 within the strip)
-            convert_tile_to_output(
-                &tile_frame,
-                strip_buf,
+            place_tile(
+                &mut tile_frame,
+                (dst_x, y_offset),
+                (copy_w, copy_h),
                 layout,
-                dst_x,
-                0, // relative to strip, not to full image
-                copy_w,
-                copy_h,
-                output_width,
-            );
+                &strip,
+                strip_buf,
+                limits,
+            )?;
         }
     }
 
     Ok(Some((output_width, output_height)))
-}
-
-/// Color-convert a single decoded tile directly into the correct region
-/// of the output RGB/RGBA/BGR/BGRA buffer.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convert_tile_to_output(
-    tile: &crate::hevc::DecodedFrame,
-    output: &mut [u8],
-    layout: PixelLayout,
-    dst_x: u32,
-    dst_y: u32,
-    copy_w: u32,
-    copy_h: u32,
-    output_width: u32,
-) {
-    let bpp = layout.bytes_per_pixel();
-    let shift = tile.bit_depth - 8;
-    let src_x_start = tile.crop_left;
-    let src_y_start = tile.crop_top;
-
-    // Fast path: 4:2:0 + Rgb8 uses SIMD-accelerated conversion
-    if tile.chroma_format == 1 && layout == PixelLayout::Rgb8 {
-        let y_stride = tile.y_stride();
-        let c_stride = tile.c_stride();
-
-        for r in 0..copy_h {
-            let src_row = src_y_start + r;
-            let out_offset = ((dst_y + r) as usize * output_width as usize + dst_x as usize) * 3;
-            let row_bytes = copy_w as usize * 3;
-            crate::hevc::color_convert::convert_420_to_rgb(
-                &tile.y_plane,
-                &tile.cb_plane,
-                &tile.cr_plane,
-                y_stride,
-                c_stride,
-                src_row,
-                src_row + 1,
-                src_x_start,
-                src_x_start + copy_w,
-                shift as u32,
-                tile.full_range,
-                tile.matrix_coeffs,
-                &mut output[out_offset..out_offset + row_bytes],
-            );
-        }
-        return;
-    }
-
-    // Scalar fallback for other layouts and chroma formats
-    let (cr_r, cb_g, cr_g, cb_b, y_bias, y_scale, rnd, shr) = if tile.full_range {
-        let (cr_r, cb_g, cr_g, cb_b) = match tile.matrix_coeffs {
-            1 => (403i32, -48, -120, 475), // BT.709
-            9 => (377, -42, -146, 482),    // BT.2020
-            _ => (359i32, -88, -183, 454), // BT.601
-        };
-        (cr_r, cb_g, cr_g, cb_b, 0i32, 256i32, 128i32, 8i32)
-    } else {
-        let (cr_r, cb_g, cr_g, cb_b) = match tile.matrix_coeffs {
-            1 => (14744i32, -1754, -4383, 17373), // BT.709
-            9 => (13806, -1541, -5349, 17615),    // BT.2020
-            _ => (13126i32, -3222, -6686, 16591), // BT.601
-        };
-        (cr_r, cb_g, cr_g, cb_b, 16i32, 9576i32, 4096i32, 13i32)
-    };
-
-    let y_stride = tile.y_stride();
-    let c_stride = tile.c_stride();
-
-    for r in 0..copy_h {
-        let src_y = src_y_start + r;
-        let out_row_start = ((dst_y + r) as usize * output_width as usize + dst_x as usize) * bpp;
-
-        for c in 0..copy_w {
-            let src_x = src_x_start + c;
-            let y_idx = src_y as usize * y_stride + src_x as usize;
-            let y_val = (tile.y_plane[y_idx] >> shift) as i32;
-
-            // Get chroma values based on chroma format
-            let (cb_val, cr_val) = match tile.chroma_format {
-                0 => (128i32, 128i32),
-                1 => {
-                    let c_idx = (src_y / 2) as usize * c_stride + (src_x / 2) as usize;
-                    (
-                        (tile.cb_plane[c_idx] >> shift) as i32,
-                        (tile.cr_plane[c_idx] >> shift) as i32,
-                    )
-                }
-                2 => {
-                    let c_idx = src_y as usize * c_stride + (src_x / 2) as usize;
-                    (
-                        (tile.cb_plane[c_idx] >> shift) as i32,
-                        (tile.cr_plane[c_idx] >> shift) as i32,
-                    )
-                }
-                3 => {
-                    let c_idx = src_y as usize * c_stride + src_x as usize;
-                    (
-                        (tile.cb_plane[c_idx] >> shift) as i32,
-                        (tile.cr_plane[c_idx] >> shift) as i32,
-                    )
-                }
-                _ => (128, 128),
-            };
-
-            let cb = cb_val - 128;
-            let cr = cr_val - 128;
-            let yv = (y_val - y_bias) * y_scale;
-            let red = ((yv + cr_r * cr + rnd) >> shr).clamp(0, 255) as u8;
-            let green = ((yv + cb_g * cb + cr_g * cr + rnd) >> shr).clamp(0, 255) as u8;
-            let blue = ((yv + cb_b * cb + rnd) >> shr).clamp(0, 255) as u8;
-
-            let out_offset = out_row_start + c as usize * bpp;
-            match layout {
-                PixelLayout::Rgb8 => {
-                    output[out_offset] = red;
-                    output[out_offset + 1] = green;
-                    output[out_offset + 2] = blue;
-                }
-                PixelLayout::Rgba8 => {
-                    output[out_offset] = red;
-                    output[out_offset + 1] = green;
-                    output[out_offset + 2] = blue;
-                    output[out_offset + 3] = 255;
-                }
-                PixelLayout::Bgr8 => {
-                    output[out_offset] = blue;
-                    output[out_offset + 1] = green;
-                    output[out_offset + 2] = red;
-                }
-                PixelLayout::Bgra8 => {
-                    output[out_offset] = blue;
-                    output[out_offset + 1] = green;
-                    output[out_offset + 2] = red;
-                    output[out_offset + 3] = 255;
-                }
-            }
-        }
-    }
 }
 
 /// Decode an auxiliary alpha plane and return it sized to match the primary frame.

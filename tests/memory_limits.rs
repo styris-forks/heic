@@ -1647,3 +1647,34 @@ fn decode_streams_a_grid_into_its_output() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Every way of decoding a grid converts it with the whole-frame conversion,
+/// so a grid whose `nclx` gives the identity matrix comes out the same from
+/// `decode_into` and `decode_rows` as from `decode`.
+#[test]
+fn streamed_grids_use_the_whole_frame_conversion() {
+    let _s = serial();
+    let t = Tile::new();
+    let mut nclx = b"nclx".to_vec();
+    nclx.extend_from_slice(&[0, 1, 0, 13, 0, 0, 0x80]);
+    let file = grid_of(&t, 2, 2, vec![bx(b"colr", &nclx)], false);
+    let limits = Limits::default();
+    let whole = request(&file, &limits).decode().unwrap();
+    let mut into = vec![0u8; whole.data.len()];
+    request(&file, &limits).decode_into(&mut into).unwrap();
+    let mut rows = Rows(Vec::new());
+    let mut strips = Vec::new();
+    struct Strips<'a>(&'a mut Rows, &'a mut Vec<u8>);
+    impl heic::RowSink for Strips<'_> {
+        fn demand(&mut self, y: u32, height: u32, min_bytes: usize) -> &mut [u8] {
+            self.1.extend_from_slice(&self.0.0);
+            self.0.demand(y, height, min_bytes)
+        }
+    }
+    request(&file, &limits)
+        .decode_rows(&mut Strips(&mut rows, &mut strips))
+        .unwrap();
+    strips.extend_from_slice(&rows.0);
+    assert!(into == whole.data, "decode_into differs from decode");
+    assert!(strips == whole.data, "decode_rows differs from decode");
+}

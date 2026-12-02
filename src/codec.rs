@@ -1194,7 +1194,9 @@ struct GridState {
     tile_height: u32,
     output_width: u32,
     output_height: u32,
-    color_override: Option<(bool, u8)>,
+    /// Where the upright grid's samples land, for each strip to take its own.
+    upright: crate::decode::Placement,
+    color: crate::decode::GridColor,
     layout: crate::PixelLayout,
 }
 
@@ -1350,7 +1352,7 @@ impl HeicStreamDecoder {
         stop: &dyn enough::Stop,
         _probe_info: &crate::ImageInfo,
     ) -> Result<Option<GridState>, At<HeicError>> {
-        use crate::heif::{self, ColorInfo, ItemType};
+        use crate::heif::{self, ItemType};
 
         stop.check().map_err(|r| at!(HeicError::Cancelled(r)))?;
 
@@ -1387,6 +1389,11 @@ impl HeicStreamDecoder {
             .hevc_config
             .ok_or_else(|| at!(HeicError::InvalidData("Missing tile hvcC config")))?
             .clone();
+        // Each tile is converted on its own exactly as the whole grid would be.
+        let upright = crate::decode::Placement::of(&primary_item, grid.width, grid.height, true)?;
+        if !upright.converts_exactly(&grid, tile_config.chroma_format) {
+            return Ok(None);
+        }
 
         // Negotiate 8-bit layout for grid tiles (no alpha, ≤8-bit)
         let available = available_descriptors(false, 8);
@@ -1401,16 +1408,7 @@ impl HeicStreamDecoder {
         let strip_bytes =
             u64::from(grid.width) * u64::from(grid.tile_height) * layout.bytes_per_pixel() as u64;
         let tile_limits = grid.tile_limits(limits, strip_bytes)?;
-
-        // Color override from grid item's colr nclx
-        let color_override = match container.item_nclx(primary_item.id) {
-            Some(ColorInfo::Nclx {
-                full_range,
-                matrix_coefficients,
-                ..
-            }) => Some((*full_range, *matrix_coefficients as u8)),
-            _ => None,
-        };
+        let color = crate::decode::GridColor::of(container, &primary_item, &tile_config);
 
         let tile_data = grid.owned_tile_data(container, limits)?;
 
@@ -1424,7 +1422,8 @@ impl HeicStreamDecoder {
             tile_height: grid.tile_height,
             output_width: grid.width,
             output_height: grid.height,
-            color_override,
+            upright,
+            color,
             layout,
         }))
     }
@@ -1436,7 +1435,7 @@ impl HeicStreamDecoder {
             stop.check().map_err(|r| at!(HeicError::Cancelled(r)))?;
         }
 
-        let grid = self.grid.as_ref().ok_or_else(|| {
+        let grid = self.grid.as_mut().ok_or_else(|| {
             at!(HeicError::InvalidData(
                 "grid not initialized for streaming decode"
             ))
@@ -1475,6 +1474,7 @@ impl HeicStreamDecoder {
 
         let cols = grid.cols as usize;
         let row_start = row as usize * cols;
+        let strip = grid.upright.strip(y_offset, strip_h);
 
         for col in 0..cols {
             let tile_idx = row_start + col;
@@ -1493,10 +1493,7 @@ impl HeicStreamDecoder {
             )
             .at()?;
 
-            if let Some((fr, mc)) = grid.color_override {
-                tile_frame.full_range = fr;
-                tile_frame.matrix_coeffs = mc;
-            }
+            grid.color.give(&mut tile_frame);
 
             let Some((dst_x, copy_w)) = crate::decode::tile_span(
                 col as u32,
@@ -1508,16 +1505,15 @@ impl HeicStreamDecoder {
             };
             let copy_h = tile_frame.cropped_height().min(strip_h);
 
-            crate::decode::convert_tile_to_output(
-                &tile_frame,
-                &mut self.strip_buffer,
+            crate::decode::place_tile(
+                &mut tile_frame,
+                (dst_x, y_offset),
+                (copy_w, copy_h),
                 grid.layout,
-                dst_x,
-                0,
-                copy_w,
-                copy_h,
-                grid.output_width,
-            );
+                &strip,
+                &mut self.strip_buffer,
+                &grid.tile_limits,
+            )?;
         }
 
         self.current_grid_row += 1;
