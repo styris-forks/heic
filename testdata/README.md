@@ -30,3 +30,10 @@ Generated test images at various quality levels. No third-party license applies.
 `four.hevc` is a 256x256 intra still from ffmpeg's `testsrc2`, coded by x265 as four slices
 (`-x265-params slices=4:keyint=1`, with WPP, which x265 needs for more than one). No
 third-party license applies.
+
+### `video/`
+
+`flat_420.hevc`, `flat_422.hevc` and `flat_444.hevc` are four 128x128 frames of ffmpeg's
+`color=c=0x406080` in each chroma format, coded by x265 as an I frame then three P frames
+(`-x265-params keyint=4:bframes=0:ctu=64`), so their P frames are 64x64 blocks copied from the I
+frame. No third-party license applies.

@@ -3287,8 +3287,9 @@ impl<'a> SliceContext<'a> {
                 bit_depth: self.sps.bit_depth_c(),
             };
             let cbuf_size = (cpw * cph) as usize;
-            let mut cpred0 = [0i16; 1024];
-            let mut cpred1 = [0i16; 1024];
+            // As large as luma's, since 4:4:4 chroma blocks are luma's size
+            let mut cpred0 = [0i16; 4096];
+            let mut cpred1 = [0i16; 4096];
 
             for c_idx in 0..2u8 {
                 let mc_one = |rf: &DecodedFrame,
