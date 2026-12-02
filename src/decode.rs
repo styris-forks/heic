@@ -235,6 +235,21 @@ pub(crate) fn to_layout(
     Ok(Metered::new(data, charge))
 }
 
+/// Writes `frame`'s visible pixels in `layout` into `output`, exactly as
+/// [`to_layout`] makes them.
+pub(crate) fn write_layout(
+    frame: &crate::hevc::DecodedFrame,
+    layout: PixelLayout,
+    output: &mut [u8],
+) {
+    match layout {
+        PixelLayout::Rgb8 => frame.write_rgb_into(output),
+        PixelLayout::Rgba8 => frame.write_rgba_into(output),
+        PixelLayout::Bgr8 => frame.write_bgr_into(output),
+        PixelLayout::Bgra8 => frame.write_bgra_into(output),
+    };
+}
+
 /// Checks that `frame`, which stays allocated, and an output of
 /// `bytes_per_pixel` for each of its visible pixels fit `limits` together.
 pub(crate) fn check_output(

@@ -1437,3 +1437,49 @@ fn repeated_boxes_share_one_cap() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A `rows`×`cols` grid of `example.heic`'s frame, each tile its own item,
+/// with that frame as its alpha.
+fn grid_with_alpha(t: &Tile, rows: u32, cols: u32) -> Vec<u8> {
+    let mut f = Heif {
+        primary: 1,
+        ..Default::default()
+    };
+    let config = f.prop(hvcc(&t.config, &t.nals()));
+    let size = f.prop(ispe(t.width, t.height));
+    let (w, h) = (t.width * cols, t.height * rows);
+    let grid_size = f.prop(ispe(w, h));
+    let desc = f.blob(grid_descriptor(rows, cols, w, h));
+    f.item(1, b"grid", vec![desc], vec![grid_size]);
+    let tiles = (rows * cols) as u16;
+    for id in 2..2 + tiles {
+        let blob = f.blob(t.data.clone());
+        f.item(id, b"hvc1", vec![blob], vec![config, size]);
+    }
+    f.refs.push((*b"dimg", 1, (2..2 + tiles).collect()));
+    let alpha = f.prop(auxc("urn:mpeg:hevc:2015:auxid:1"));
+    let blob = f.blob(t.data.clone());
+    f.item(2 + tiles, b"hvc1", vec![blob], vec![config, size, alpha]);
+    f.refs.push((*b"auxl", 2 + tiles, vec![1]));
+    f.build()
+}
+
+/// `decode_rows` writes a whole frame straight into the sink, as
+/// `decode_into` does, rather than converting it to a buffer of its own
+/// first and copying that in.
+#[test]
+fn rows_are_written_straight_into_the_sink() {
+    let _s = serial();
+    let t = Tile::new();
+    let file = grid_with_alpha(&t, 3, 3);
+    let mut unlimited = Limits::default();
+    unlimited.max_memory_bytes = None;
+    let (into, into_peak) = decode_by("decode_into", &file, &unlimited);
+    let (rows, rows_peak) = decode_by("decode_rows", &file, &unlimited);
+    assert!(
+        into == "Ok" && rows == "Ok" && rows_peak <= into_peak + UNCOUNTED,
+        "decode_into: {into}, peak {}, decode_rows: {rows}, peak {}",
+        mib(into_peak),
+        mib(rows_peak)
+    );
+}

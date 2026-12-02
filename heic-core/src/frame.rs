@@ -443,6 +443,21 @@ impl DecodedFrame {
     /// Uses SIMD-accelerated conversion for 4:2:0 chroma (AVX2 on x86-64).
     pub fn to_rgb(&self) -> Result<Vec<u8>> {
         let mut rgb = zeroed_vec(self.total_cropped_bytes(3))?;
+        self.write_rgb_into(&mut rgb);
+        Ok(rgb)
+    }
+
+    /// Write cropped pixels into a pre-allocated buffer in RGB format,
+    /// exactly as [`to_rgb`](Self::to_rgb) makes them.
+    ///
+    /// The buffer must be at least `cropped_width * cropped_height * 3` bytes,
+    /// or nothing is written. Returns the number of bytes written (always
+    /// `cropped_width * cropped_height * 3`).
+    pub fn write_rgb_into(&self, output: &mut [u8]) -> usize {
+        let needed = self.total_cropped_bytes(3);
+        let Some(rgb) = output.get_mut(..needed) else {
+            return needed;
+        };
         let shift = self.bit_depth - 8;
 
         let y_start = self.crop_top;
@@ -469,7 +484,7 @@ impl DecodedFrame {
                     out_idx += 3;
                 }
             }
-            return Ok(rgb);
+            return needed;
         }
 
         if self.chroma_format == 1 {
@@ -488,7 +503,7 @@ impl DecodedFrame {
                 shift as u32,
                 self.full_range,
                 self.matrix_coeffs,
-                &mut rgb,
+                rgb,
             );
         } else if self.chroma_format == 3 {
             // SIMD-accelerated 4:4:4 path (full-resolution chroma, no upsampling).
@@ -505,7 +520,7 @@ impl DecodedFrame {
                 shift as u32,
                 self.full_range,
                 self.matrix_coeffs,
-                &mut rgb,
+                rgb,
             );
         } else {
             for y in y_start..y_end {
@@ -522,7 +537,7 @@ impl DecodedFrame {
             }
         }
 
-        Ok(rgb)
+        needed
     }
 
     /// Convert YCbCr to interleaved BGRA bytes with conformance window cropping.
@@ -597,60 +612,6 @@ impl DecodedFrame {
         }
 
         Ok(bgr)
-    }
-
-    /// Write cropped pixels into a pre-allocated buffer in RGB format.
-    ///
-    /// The buffer must be at least `cropped_width * cropped_height * 3` bytes.
-    /// Returns the number of bytes written (always `cropped_width * cropped_height * 3`).
-    pub fn write_rgb_into(&self, output: &mut [u8]) -> usize {
-        let shift = self.bit_depth - 8;
-
-        let y_start = self.crop_top;
-        let y_end = self.height.saturating_sub(self.crop_bottom);
-        let x_start = self.crop_left;
-        let x_end = self.width.saturating_sub(self.crop_right);
-        let w = self.width as usize;
-
-        let mut offset = 0;
-        if self.chroma_format == 1 {
-            // SIMD-accelerated 4:2:0 path
-            let c_stride = self.c_stride();
-            let needed = self.total_cropped_bytes(3);
-            if output.len() >= needed {
-                color_convert::convert_420_to_rgb(
-                    &self.y_plane,
-                    &self.cb_plane,
-                    &self.cr_plane,
-                    w,
-                    c_stride,
-                    y_start,
-                    y_end,
-                    x_start,
-                    x_end,
-                    shift as u32,
-                    self.full_range,
-                    self.matrix_coeffs,
-                    output,
-                );
-            }
-        } else {
-            for y in y_start..y_end {
-                for x in x_start..x_end {
-                    let y_idx = y as usize * w + x as usize;
-                    let y_val = (self.y_plane[y_idx] >> shift) as i32;
-                    let (cb_val, cr_val) = self.get_chroma(x, y, shift);
-                    let (r, g, b) = self.ycbcr_to_rgb(y_val, cb_val, cr_val);
-                    if offset + 3 <= output.len() {
-                        output[offset] = r;
-                        output[offset + 1] = g;
-                        output[offset + 2] = b;
-                        offset += 3;
-                    }
-                }
-            }
-        }
-        self.total_cropped_bytes(3)
     }
 
     /// Write cropped pixels into a pre-allocated buffer in RGBA format.

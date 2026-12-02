@@ -1542,21 +1542,7 @@ impl<'a> DecodeRequest<'a> {
             }));
         }
 
-        match self.layout {
-            PixelLayout::Rgb8 => {
-                frame.write_rgb_into(output);
-            }
-            PixelLayout::Rgba8 => {
-                frame.write_rgba_into(output);
-            }
-            PixelLayout::Bgr8 => {
-                frame.write_bgr_into(output);
-            }
-            PixelLayout::Bgra8 => {
-                frame.write_bgra_into(output);
-            }
-        }
-
+        decode::write_layout(&frame, self.layout, output);
         Ok((width, height))
     }
 
@@ -1594,19 +1580,24 @@ impl<'a> DecodeRequest<'a> {
             return Ok(result);
         }
 
-        // Fallback: full-frame decode then write to sink as one strip
+        // Fallback: full-frame decode, written into the sink as one strip
         let frame = self.frame(&limits)?;
 
         let width = frame.cropped_width();
         let height = frame.cropped_height();
-        self.check_output(&limits, &frame)?;
-        let data = decode::to_layout(&frame, self.layout, &limits)?;
-
-        let bpp = self.layout.bytes_per_pixel();
-        let row_bytes = width as usize * bpp;
-        let min_bytes = row_bytes * height as usize;
+        limits.check_dimensions(width, height)?;
+        let min_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(self.layout.bytes_per_pixel()))
+            .ok_or_else(|| at!(HeicError::LimitExceeded("output size overflows usize")))?;
         let buf = sink.try_demand(0, height, min_bytes)?;
-        buf[..data.len()].copy_from_slice(&data);
+        if buf.len() < min_bytes {
+            return Err(at!(HeicError::BufferTooSmall {
+                required: min_bytes,
+                actual: buf.len(),
+            }));
+        }
+        decode::write_layout(&frame, self.layout, buf);
 
         Ok((width, height))
     }
