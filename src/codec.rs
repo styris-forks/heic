@@ -954,6 +954,13 @@ impl HeicDecoder<'_> {
                 let h = frame.cropped_height();
 
                 let wants_alpha = negotiated == PixelDescriptor::RGBA16_SRGB;
+                crate::decode::check_output(
+                    self.limits
+                        .as_ref()
+                        .unwrap_or(&crate::decode::DEFAULT_LIMITS),
+                    &frame,
+                    if has_alpha || wants_alpha { 8 } else { 6 },
+                )?;
                 if has_alpha || wants_alpha {
                     let desc = cicp_descriptor(
                         PixelDescriptor::RGBA16_SRGB,
@@ -1166,6 +1173,7 @@ impl HeicDecoder<'_> {
 struct GridState {
     tile_data: alloc::vec::Vec<alloc::vec::Vec<u8>>,
     tile_config: crate::heif::HevcDecoderConfig,
+    tile_limits: crate::Limits,
     rows: u32,
     cols: u32,
     tile_width: u32,
@@ -1274,19 +1282,18 @@ impl HeicStreamDecoder {
             let has_alpha = frame.alpha_plane.is_some();
 
             let wants_alpha = negotiated == PixelDescriptor::RGBA16_SRGB;
+            crate::decode::check_output(
+                limits.unwrap_or(&crate::decode::DEFAULT_LIMITS),
+                &frame,
+                if has_alpha || wants_alpha { 8 } else { 6 },
+            )?;
             if has_alpha || wants_alpha {
                 let desc = cicp_descriptor(
                     PixelDescriptor::RGBA16_SRGB,
                     frame.color_primaries as u16,
                     frame.transfer_characteristics as u16,
                 );
-                let rgba_data = frame.to_rgba16().map_err(crate::error::at_core)?;
-                let pixels: alloc::vec::Vec<Rgba<u16>> = rgba_data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&[r, g, b, a]| Rgba { r, g, b, a })
-                    .collect();
+                let pixels = u16_vec_to_rgba(frame.to_rgba16().map_err(crate::error::at_core)?);
                 let w = frame.cropped_width();
                 let h = frame.cropped_height();
                 let widened = PixelBuffer::from_pixels_erased(pixels, w, h)
@@ -1358,7 +1365,7 @@ impl HeicStreamDecoder {
         stop: &dyn enough::Stop,
         _probe_info: &crate::ImageInfo,
     ) -> Result<Option<GridState>, At<HeicError>> {
-        use crate::heif::{self, ColorInfo, FourCC, ItemType};
+        use crate::heif::{self, ColorInfo, ItemType};
 
         stop.check().map_err(|r| at!(HeicError::Cancelled(r)))?;
 
@@ -1395,32 +1402,6 @@ impl HeicStreamDecoder {
             return Ok(None);
         }
 
-        // Parse grid descriptor
-        let grid_data = container.get_item_data(primary_item.id)?;
-        if grid_data.len() < 8 {
-            return Err(at!(HeicError::InvalidData("Grid descriptor too short")));
-        }
-
-        let flags = grid_data[1];
-        let rows = grid_data[2] as u32 + 1;
-        let cols = grid_data[3] as u32 + 1;
-        let (output_width, output_height) = if (flags & 1) != 0 {
-            if grid_data.len() < 12 {
-                return Err(at!(HeicError::InvalidData(
-                    "Grid descriptor too short for 32-bit dims",
-                )));
-            }
-            (
-                u32::from_be_bytes([grid_data[4], grid_data[5], grid_data[6], grid_data[7]]),
-                u32::from_be_bytes([grid_data[8], grid_data[9], grid_data[10], grid_data[11]]),
-            )
-        } else {
-            (
-                u16::from_be_bytes([grid_data[4], grid_data[5]]) as u32,
-                u16::from_be_bytes([grid_data[6], grid_data[7]]) as u32,
-            )
-        };
-
         // Always enforce the default resource ceiling when the caller passed no
         // explicit Limits. The old `if let Some(lim)` skipped the check entirely
         // in the common default-construction case, so a crafted grid with the
@@ -1428,28 +1409,28 @@ impl HeicStreamDecoder {
         // uncapped allocation (OOM on 64-bit; usize-overflow undersized strip
         // buffer + OOB index on 32-bit/wasm). Mirror the parent's
         // try_decode_grid_streaming, which uses limits.unwrap_or(&DEFAULT_LIMITS).
-        limits
-            .unwrap_or(&crate::decode::DEFAULT_LIMITS)
-            .check_dimensions(output_width, output_height)?;
-
-        // Get tile info
-        let tile_ids = container.get_item_references(primary_item.id, FourCC::DIMG);
-        let expected_tiles = (rows * cols) as usize;
-        if tile_ids.len() != expected_tiles {
-            return Err(at!(HeicError::InvalidData("Grid tile count mismatch")));
-        }
-
-        let first_tile = container
-            .get_item(tile_ids[0])
-            .ok_or_else(|| at!(HeicError::InvalidData("Missing tile item")))?;
-        let tile_config = first_tile
+        let limits = limits.unwrap_or(&crate::decode::DEFAULT_LIMITS);
+        let grid = crate::decode::Grid::parse(container, &primary_item, limits)?;
+        let tile_config = grid
+            .first_tile
             .hevc_config
             .as_ref()
             .ok_or_else(|| at!(HeicError::InvalidData("Missing tile hvcC config")))?
             .clone();
-        let (tile_width, tile_height) = first_tile
-            .dimensions
-            .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
+
+        // Negotiate 8-bit layout for grid tiles (no alpha, ≤8-bit)
+        let available = available_descriptors(false, 8);
+        let negotiated = negotiate_pixel_format(preferred, &available).ok_or_else(|| {
+            at!(HeicError::UnsupportedOperation(
+                zencodec::UnsupportedOperation::PixelFormat
+            ))
+        })?;
+        let layout = descriptor_to_layout(negotiated);
+
+        // Every tile's data is copied and kept, and so is one strip of output.
+        let strip_bytes =
+            u64::from(grid.width) * u64::from(grid.tile_height) * layout.bytes_per_pixel() as u64;
+        let tile_limits = grid.tile_limits(limits, strip_bytes)?;
 
         // Color override from grid item's colr nclx
         let color_override = match container.item_nclx(primary_item.id) {
@@ -1461,30 +1442,22 @@ impl HeicStreamDecoder {
             _ => None,
         };
 
-        // Extract tile data
-        let tile_data: alloc::vec::Vec<alloc::vec::Vec<u8>> = tile_ids
-            .iter()
-            .map(|&tid| container.get_item_data(tid).map(|cow| cow.into_owned()))
-            .collect::<Result<_, _>>()?;
-
-        // Negotiate 8-bit layout for grid tiles (no alpha, ≤8-bit)
-        let available = available_descriptors(false, 8);
-        let negotiated = negotiate_pixel_format(preferred, &available).ok_or_else(|| {
-            at!(HeicError::UnsupportedOperation(
-                zencodec::UnsupportedOperation::PixelFormat
-            ))
-        })?;
-        let layout = descriptor_to_layout(negotiated);
+        let tile_data: alloc::vec::Vec<alloc::vec::Vec<u8>> = grid
+            .tile_data(container)?
+            .into_iter()
+            .map(alloc::borrow::Cow::into_owned)
+            .collect();
 
         Ok(Some(GridState {
             tile_data,
             tile_config,
-            rows,
-            cols,
-            tile_width,
-            tile_height,
-            output_width,
-            output_height,
+            tile_limits,
+            rows: grid.rows,
+            cols: grid.cols,
+            tile_width: grid.tile_width,
+            tile_height: grid.tile_height,
+            output_width: grid.width,
+            output_height: grid.height,
             color_override,
             layout,
         }))
@@ -1534,10 +1507,17 @@ impl HeicStreamDecoder {
             if tile_idx >= grid.tile_data.len() {
                 break;
             }
-            let mut tile_frame =
-                crate::hevc::decode_with_config(&grid.tile_config, &grid.tile_data[tile_idx])
-                    .map_err(crate::error::hevc_at)
-                    .at()?;
+            let stop: &dyn enough::Stop = match self.stop {
+                Some(ref s) => s,
+                None => &enough::Unstoppable,
+            };
+            let mut tile_frame = crate::hevc::decode_with_config_limited(
+                &grid.tile_config,
+                &grid.tile_data[tile_idx],
+                stop,
+                &grid.tile_limits,
+            )
+            .at()?;
 
             if let Some((fr, mc)) = grid.color_override {
                 tile_frame.full_range = fr;

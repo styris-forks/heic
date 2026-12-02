@@ -354,7 +354,9 @@ pub struct Limits {
     pub max_height: Option<u64>,
     /// Maximum total pixel count (width * height)
     pub max_pixels: Option<u64>,
-    /// Maximum memory usage in bytes
+    /// Maximum memory usage in bytes: what a decode holds at its peak, its
+    /// frames, per-block maps and output, not counting a buffer the caller
+    /// passes in
     pub max_memory_bytes: Option<u64>,
     /// Per-site allocation-fallibility preference, applied at the untrusted
     /// decode allocation sites (full-image planes, concatenated payloads).
@@ -443,6 +445,16 @@ impl Limits {
             )));
         }
         Ok(())
+    }
+
+    /// The limits for each of `ways` decodes that run together while `held`
+    /// bytes stay allocated: what's left of `max_memory_bytes`, split evenly.
+    pub(crate) fn share(&self, held: u64, ways: u64) -> Result<Self> {
+        self.check_memory(held)?;
+        Ok(Self {
+            max_memory_bytes: self.max_memory_bytes.map(|max| (max - held) / ways.max(1)),
+            ..self.clone()
+        })
     }
 }
 
@@ -1457,14 +1469,7 @@ impl<'a> DecodeRequest<'a> {
 
         let width = frame.cropped_width();
         let height = frame.cropped_height();
-
-        // Check limits on final output dimensions
-        if let Some(limits) = self.limits {
-            limits.check_dimensions(width, height)?;
-            let output_bytes =
-                u64::from(width) * u64::from(height) * self.layout.bytes_per_pixel() as u64;
-            limits.check_memory(output_bytes)?;
-        }
+        self.check_output(&frame)?;
 
         let data = match self.layout {
             PixelLayout::Rgb8 => frame.to_rgb().map_err(crate::error::at_core)?,
@@ -1604,14 +1609,7 @@ impl<'a> DecodeRequest<'a> {
 
         let width = frame.cropped_width();
         let height = frame.cropped_height();
-
-        // Check limits on final output dimensions
-        if let Some(limits) = self.limits {
-            limits.check_dimensions(width, height)?;
-            let output_bytes =
-                u64::from(width) * u64::from(height) * self.layout.bytes_per_pixel() as u64;
-            limits.check_memory(output_bytes)?;
-        }
+        self.check_output(&frame)?;
 
         let data = match self.layout {
             PixelLayout::Rgb8 => frame.to_rgb().map_err(crate::error::at_core)?,
@@ -1627,6 +1625,14 @@ impl<'a> DecodeRequest<'a> {
         buf[..data.len()].copy_from_slice(&data);
 
         Ok((width, height))
+    }
+
+    /// Checks the output this request makes from `frame` against its limits,
+    /// with the frame still held while the output is made.
+    fn check_output(&self, frame: &hevc::DecodedFrame) -> Result<()> {
+        let limits = self.limits.unwrap_or(&decode::DEFAULT_LIMITS);
+        limits.check_dimensions(frame.cropped_width(), frame.cropped_height())?;
+        decode::check_output(limits, frame, self.layout.bytes_per_pixel() as u64)
     }
 
     /// Decode to raw YCbCr frame (advanced use).

@@ -7,14 +7,14 @@ use core::cell::Cell;
 
 use enough::{Stop, Unstoppable};
 
-use whereat::{ResultAtExt, at};
+use whereat::{At, ResultAtExt, at};
 
 use crate::error::check_stop;
 use crate::heif::{self, CleanAperture, ColorInfo, FourCC, ItemType, Transform};
 use crate::hevc::transforms::DecodedFrameTransformExt;
 use crate::{
-    DecodeOutput, DecoderConfig, GainMapOrigin, HdrGainMap, HeicError, Limits, PixelLayout, Result,
-    floor_f64, round_f64,
+    DecodeOutput, GainMapOrigin, HdrGainMap, HeicError, Limits, PixelLayout, Result, floor_f64,
+    round_f64,
 };
 
 /// Maximum derived-image (iden/grid/iovl) recursion depth.
@@ -131,11 +131,10 @@ fn decode_tiles_parallel(
     tile_config: &crate::heif::HevcDecoderConfig,
     max_threads: Option<usize>,
     stop: &dyn Stop,
+    limits: &Limits,
 ) -> Result<Vec<crate::hevc::DecodedFrame>> {
     let decode_tile = |tile_data: &Cow<'_, [u8]>| {
-        crate::hevc::decode_with_config_stop(tile_config, tile_data, stop)
-            .map_err(crate::error::hevc_at)
-            .at()
+        crate::hevc::decode_with_config_limited(tile_config, tile_data, stop, limits).at()
     };
     match max_threads {
         Some(1) => {
@@ -191,6 +190,142 @@ pub(crate) static DEFAULT_LIMITS: Limits = Limits {
     alloc_pref: crate::alloc_util::AllocPreference::CodecDefault,
 };
 
+/// What a decoded frame holds: its planes, alpha and per-block maps.
+pub(crate) fn held_bytes(frame: &crate::hevc::DecodedFrame) -> u64 {
+    let samples = frame.y_plane.len()
+        + frame.cb_plane.len()
+        + frame.cr_plane.len()
+        + frame.alpha_plane.as_ref().map_or(0, Vec::len);
+    (samples * 2 + frame.deblock_flags.len() + frame.qp_map.len()) as u64
+}
+
+/// Checks that `frame`, which stays allocated, and an output of
+/// `bytes_per_pixel` for each of its visible pixels fit `limits` together.
+pub(crate) fn check_output(
+    limits: &Limits,
+    frame: &crate::hevc::DecodedFrame,
+    bytes_per_pixel: u64,
+) -> Result<()> {
+    let pixels = u64::from(frame.cropped_width()) * u64::from(frame.cropped_height());
+    limits.check_memory(held_bytes(frame).saturating_add(pixels.saturating_mul(bytes_per_pixel)))
+}
+
+/// A grid item's layout, read with the checks every way of decoding a grid
+/// shares.
+pub(crate) struct Grid {
+    pub(crate) rows: u32,
+    pub(crate) cols: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) tile_ids: Vec<u32>,
+    pub(crate) first_tile: heif::Item,
+    pub(crate) tile_width: u32,
+    pub(crate) tile_height: u32,
+    /// The data of every tile listing together, which the grid holds while
+    /// it decodes.
+    tile_bytes: u64,
+}
+
+impl Grid {
+    pub(crate) fn parse(
+        container: &heif::HeifContainer<'_>,
+        item: &heif::Item,
+        limits: &Limits,
+    ) -> Result<Self> {
+        let data = container.get_item_data(item.id)?;
+        if data.len() < 8 {
+            return Err(at!(HeicError::InvalidData("Grid descriptor too short")));
+        }
+        let flags = data[1];
+        let rows = data[2] as u32 + 1;
+        let cols = data[3] as u32 + 1;
+        let (width, height) = if (flags & 1) != 0 {
+            if data.len() < 12 {
+                return Err(at!(HeicError::InvalidData(
+                    "Grid descriptor too short for 32-bit dims"
+                )));
+            }
+            (
+                u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+                u32::from_be_bytes([data[8], data[9], data[10], data[11]]),
+            )
+        } else {
+            (
+                u16::from_be_bytes([data[4], data[5]]) as u32,
+                u16::from_be_bytes([data[6], data[7]]) as u32,
+            )
+        };
+        limits.check_dimensions(width, height)?;
+
+        let tile_ids = container.get_item_references(item.id, FourCC::DIMG);
+        if tile_ids.len() != (rows * cols) as usize {
+            return Err(at!(HeicError::InvalidData("Grid tile count mismatch")));
+        }
+        let first_tile = container
+            .get_item(tile_ids[0])
+            .ok_or_else(|| at!(HeicError::InvalidData("Missing tile item")))?;
+        let (tile_width, tile_height) = first_tile
+            .dimensions
+            .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
+        // The tile size, which the first tile declares for all of them, is
+        // checked like a single item's.
+        limits.check_dimensions(tile_width, tile_height)?;
+
+        // The same tile can be listed many times, and a tile stored in more
+        // than one extent is copied for each listing, so the total is
+        // refused before anything is gathered.
+        let tile_bytes = tile_ids.iter().try_fold(0u64, |total, &id| {
+            Ok::<_, At<HeicError>>(total.saturating_add(container.item_data_len(id)?))
+        })?;
+        if tile_bytes > container.file_len() as u64 {
+            return Err(at!(HeicError::LimitExceeded(
+                "grid tile data is larger than the file"
+            )));
+        }
+
+        Ok(Self {
+            rows,
+            cols,
+            width,
+            height,
+            tile_ids,
+            first_tile,
+            tile_width,
+            tile_height,
+            tile_bytes,
+        })
+    }
+
+    /// The limits each tile is decoded under while `held` bytes and the
+    /// grid's tile data stay allocated. A row's tiles are budgeted as if
+    /// they decode together, as they do with `parallel`, so a grid gets the
+    /// same answer with or without it. The first tile's SPS is checked here,
+    /// so a grid that can't fit is refused before anything is allocated.
+    pub(crate) fn tile_limits(&self, limits: &Limits, held: u64) -> Result<Limits> {
+        let tile_limits =
+            limits.share(held.saturating_add(self.tile_bytes), u64::from(self.cols))?;
+        if let Some(bytes) = self
+            .first_tile
+            .hevc_config
+            .as_ref()
+            .and_then(crate::hevc::config_decode_bytes)
+        {
+            tile_limits.check_memory(bytes)?;
+        }
+        Ok(tile_limits)
+    }
+
+    pub(crate) fn tile_data<'a>(
+        &self,
+        container: &heif::HeifContainer<'a>,
+    ) -> Result<Vec<Cow<'a, [u8]>>> {
+        self.tile_ids
+            .iter()
+            .map(|&id| container.get_item_data(id))
+            .collect()
+    }
+}
+
 /// Core decode-to-frame implementation shared by all entry points.
 pub(crate) fn decode_to_frame(
     data: &[u8],
@@ -209,12 +344,10 @@ pub(crate) fn decode_to_frame(
         .primary_item()
         .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
 
-    // Check limits on primary item dimensions if available from ispe
+    // The declared size is checked up front. Memory is checked where each
+    // frame is allocated, at the size it really has.
     if let Some((w, h)) = primary_item.dimensions {
         limits.check_dimensions(w, h)?;
-        // Estimate memory before allocating frames
-        let estimated = DecoderConfig::estimate_memory(w, h, PixelLayout::Rgba8);
-        limits.check_memory(estimated)?;
     }
 
     check_stop(stop)?;
@@ -239,9 +372,15 @@ pub(crate) fn decode_to_frame(
                 .first()
                 .copied()
         });
+    // The alpha image decodes while the frame and the plane it's copied into
+    // are held. One that can't fit is left out, like one that fails.
+    let alpha_plane_bytes =
+        u64::from(frame.cropped_width()) * u64::from(frame.cropped_height()) * 2;
     if let Some(alpha_id) = alpha_id
+        && let Ok(alpha_limits) =
+            limits.share(held_bytes(&frame).saturating_add(alpha_plane_bytes), 1)
         && let Some(alpha_plane) =
-            decode_alpha_plane(&container, alpha_id, &frame, limits, stop, backends)
+            decode_alpha_plane(&container, alpha_id, &frame, &alpha_limits, stop, backends)
     {
         frame.alpha_plane = Some(alpha_plane);
     }
@@ -274,33 +413,30 @@ fn decode_item(
         ItemType::Iovl => decode_iovl(container, item, budget, limits, stop, max_threads)?,
         ItemType::Tmap => decode_tmap(container, item, budget, limits, stop, max_threads)?,
         ItemType::Hvc1 | ItemType::Unknown(_) => {
-            // HEVC path — Unknown falls through to HEVC for backwards compat
-            // Check limits before HEVC decode to avoid OOM from crafted SPS
-            // OR from extracting an oversized item out of the container.
-            // Both checks fire BEFORE `get_item_data` allocates, so a
-            // hostile grid with many large tiles can't exhaust memory by
-            // sneaking past the dimension gate while the byte budget is
-            // still untouched.
+            // HEVC path — Unknown falls through to HEVC for backwards compat.
+            // The declared size is checked here, and the decoder checks the
+            // frame against `limits` at its coded size before allocating it.
             if let Some((w, h)) = item.dimensions {
                 limits.check_dimensions(w, h)?;
-                // Conservative byte estimate: a 4K×4K Main10 frame is
-                // ~320 MB. The estimate uses saturating arithmetic so a
-                // hostile SPS (`pic_width = u32::MAX`) can't wrap.
-                let est = crate::DecoderConfig::estimate_memory(w, h, crate::PixelLayout::Rgba8);
-                limits.check_memory(est)?;
             }
             let image_data = container.get_item_data(item.id)?;
             if let Some(ref config) = item.hevc_config {
                 let (w, h) = item.dimensions.unwrap_or((0, 0));
-                crate::backend::decode_one_tile(budget.backends, config, &image_data, w, h, stop)?
+                crate::backend::decode_one_tile(
+                    budget.backends,
+                    config,
+                    &image_data,
+                    w,
+                    h,
+                    stop,
+                    limits,
+                )?
             } else if item.item_type == ItemType::Hvc1 {
                 // Annex-B raw path: no hvcC config separately, so the
                 // dispatcher trait can't be used (every native backend
                 // requires VPS/SPS/PPS through HvccParams.nal_units). Stay
                 // on the Rust path.
-                crate::hevc::decode(&image_data)
-                    .map_err(crate::error::hevc_at)
-                    .at()?
+                crate::hevc::decode_limited(&image_data, limits).at()?
             } else {
                 return Err(at!(HeicError::UnsupportedCodec(
                     "unknown item type with no decoder config"
@@ -369,6 +505,15 @@ fn decode_item(
     // composition. When orientation is skipped, the pixels stay in stored
     // orientation and the caller reports the orientation on `ImageInfo`.
     let apply_orientation = budget.apply_orientation || budget.depth > 0;
+    // Each mirror or rotation makes a new frame while the old one is held.
+    if apply_orientation
+        && item
+            .transforms
+            .iter()
+            .any(|t| matches!(t, Transform::Mirror(_) | Transform::Rotation(_)))
+    {
+        limits.check_memory(held_bytes(&frame).saturating_mul(2))?;
+    }
     for transform in &item.transforms {
         match transform {
             Transform::CleanAperture(clap) => {
@@ -595,6 +740,11 @@ fn decode_iovl(
         (8u8, 1u8)
     };
 
+    // Each tile decodes on its own while the canvas is held.
+    let tile_limits = limits.share(
+        crate::hevc::frame_bytes(canvas_width, canvas_height, chroma_format),
+        1,
+    )?;
     let mut output = crate::hevc::DecodedFrame::with_params(
         canvas_width,
         canvas_height,
@@ -619,7 +769,7 @@ fn decode_iovl(
         container,
         &first_tile_item,
         budget.deeper(),
-        limits,
+        &tile_limits,
         stop,
         max_threads,
     )?;
@@ -653,7 +803,7 @@ fn decode_iovl(
                 container,
                 &tile_item,
                 budget.deeper(),
-                limits,
+                &tile_limits,
                 stop,
                 max_threads,
             )?
@@ -800,13 +950,16 @@ fn decode_av1_item(
     obu_data.extend_from_slice(&config.config_obus);
     obu_data.extend_from_slice(image_data);
 
-    // Pre-decode limits check: use ispe dimensions if available, and feed
-    // max_pixels to rav1d's frame_size_limit so it rejects oversized frames
-    // during OBU parsing — before allocating the decoded frame.
+    // rav1d's own frame is held while it's copied into ours, so a frame costs
+    // twice what ours holds. It's checked against the declared size before
+    // decoding, and again against the size rav1d gives back, which is the one
+    // allocated. `frame_size_limit` below holds rav1d itself to `max_pixels`.
+    let av1_bytes = |w: u32, h: u32, chroma_format: u8| {
+        (total_len as u64).saturating_add(crate::hevc::frame_bytes(w, h, chroma_format) * 2)
+    };
     if let Some((w, h)) = item.dimensions {
         limits.check_dimensions(w, h)?;
-        let estimated = DecoderConfig::estimate_memory(w, h, PixelLayout::Rgba8);
-        limits.check_memory(estimated)?;
+        limits.check_memory(av1_bytes(w, h, config.chroma_format()))?;
     }
 
     check_stop(stop)?;
@@ -858,6 +1011,8 @@ fn decode_av1_item(
         rav1d_safe::PixelLayout::I444 => 3,
     };
 
+    limits.check_dimensions(width, height)?;
+    limits.check_memory(av1_bytes(width, height, chroma_format))?;
     let mut output =
         crate::hevc::DecodedFrame::with_params(width, height, bit_depth, chroma_format)
             .map_err(crate::error::at_core)?;
@@ -967,10 +1122,7 @@ fn decode_unci_item(
         return Err(at!(HeicError::InvalidData("unci item has zero dimensions")));
     }
 
-    // Check limits on unci dimensions before allocating
     limits.check_dimensions(width, height)?;
-    let estimated = DecoderConfig::estimate_memory(width, height, PixelLayout::Rgba8);
-    limits.check_memory(estimated)?;
 
     let num_components = unc_config.components.len();
     if num_components == 0 {
@@ -1012,6 +1164,13 @@ fn decode_unci_item(
             "unci decompressed size exceeds limit"
         )));
     }
+    // The 4:4:4 frame, filled while the decompressed data is still held.
+    let decompressed = if item.compression_config.is_some() {
+        expected_size
+    } else {
+        0
+    };
+    limits.check_memory(crate::hevc::frame_bytes(width, height, 3).saturating_add(decompressed))?;
     let expected_size = expected_size as usize;
 
     check_stop(stop)?;
@@ -1169,47 +1328,8 @@ fn decode_grid(
     stop: &dyn Stop,
     max_threads: Option<usize>,
 ) -> Result<crate::hevc::DecodedFrame> {
-    // Parse grid descriptor
-    let grid_data = container.get_item_data(grid_item.id)?;
-
-    if grid_data.len() < 8 {
-        return Err(at!(HeicError::InvalidData("Grid descriptor too short")));
-    }
-
-    let flags = grid_data[1];
-    let rows = grid_data[2] as u32 + 1;
-    let cols = grid_data[3] as u32 + 1;
-    let (output_width, output_height) = if (flags & 1) != 0 {
-        if grid_data.len() < 12 {
-            return Err(at!(HeicError::InvalidData(
-                "Grid descriptor too short for 32-bit dims"
-            )));
-        }
-        (
-            u32::from_be_bytes([grid_data[4], grid_data[5], grid_data[6], grid_data[7]]),
-            u32::from_be_bytes([grid_data[8], grid_data[9], grid_data[10], grid_data[11]]),
-        )
-    } else {
-        (
-            u16::from_be_bytes([grid_data[4], grid_data[5]]) as u32,
-            u16::from_be_bytes([grid_data[6], grid_data[7]]) as u32,
-        )
-    };
-
-    // Check grid output dimensions against limits
-    limits.check_dimensions(output_width, output_height)?;
-
-    // Get tile item IDs from iref
-    let tile_ids = container.get_item_references(grid_item.id, FourCC::DIMG);
-    let expected_tiles = (rows * cols) as usize;
-    if tile_ids.len() != expected_tiles {
-        return Err(at!(HeicError::InvalidData("Grid tile count mismatch")));
-    }
-
-    // Get config from the first tile item — supports HEVC, AV1, and unci tiles
-    let first_tile = container
-        .get_item(tile_ids[0])
-        .ok_or_else(|| at!(HeicError::InvalidData("Missing tile item")))?;
+    let grid = Grid::parse(container, grid_item, limits)?;
+    let first_tile = &grid.first_tile;
 
     // Determine bit depth and chroma format from the tile's codec config
     let (bit_depth, chroma_format) = if let Some(ref config) = first_tile.hevc_config {
@@ -1231,126 +1351,77 @@ fn decode_grid(
         )));
     };
 
-    // Get tile dimensions from ispe
-    let (tile_width, tile_height) = first_tile
-        .dimensions
-        .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
-    let mut output = crate::hevc::DecodedFrame::with_params(
-        output_width,
-        output_height,
-        bit_depth,
-        chroma_format,
-    )
-    .map_err(crate::error::at_core)?;
+    let tile_limits = grid.tile_limits(
+        limits,
+        crate::hevc::frame_bytes(grid.width, grid.height, chroma_format),
+    )?;
+    let mut output =
+        crate::hevc::DecodedFrame::with_params(grid.width, grid.height, bit_depth, chroma_format)
+            .map_err(crate::error::at_core)?;
 
-    // Streaming decode: decode tiles and blit immediately, dropping each tile
-    // (or row of tiles) before decoding the next. This keeps peak memory at
-    // output + 1 tile (sequential) or output + 1 row of tiles (parallel).
     check_stop(stop)?;
-    let tile_data_list: Vec<Cow<'_, [u8]>> = tile_ids
-        .iter()
-        .map(|&tid| container.get_item_data(tid))
-        .collect::<core::result::Result<_, _>>()?;
+    let tile_data = grid.tile_data(container)?;
+    let cols = grid.cols as usize;
 
-    // For HEVC grids, use the parallel decode path when available
-    let hevc_tile_config = first_tile.hevc_config.as_ref();
-
-    #[cfg(feature = "parallel")]
-    {
-        if let Some(tile_config) = hevc_tile_config {
-            // Parallel HEVC: decode tiles concurrently (respecting max_threads), then blit.
-            let all_tiles = decode_tiles_parallel(&tile_data_list, tile_config, max_threads, stop)?;
-
-            for (tile_idx, tile_frame) in all_tiles.iter().enumerate() {
-                if tile_idx == 0 {
-                    output.full_range = tile_frame.full_range;
-                    output.matrix_coeffs = tile_frame.matrix_coeffs;
-                }
-                blit_tile_to_grid(
-                    &mut output,
-                    tile_frame,
-                    tile_idx,
-                    cols,
-                    tile_width,
-                    tile_height,
-                    output_width,
-                    output_height,
-                    chroma_format,
-                );
+    // A row of tiles at a time, blitted and dropped before the next row, so
+    // the output and one row are the most held at once.
+    for (row, row_data) in tile_data.chunks(cols).enumerate() {
+        let tiles: Vec<crate::hevc::DecodedFrame> = match first_tile.hevc_config.as_ref() {
+            #[cfg(feature = "parallel")]
+            Some(config) => {
+                decode_tiles_parallel(row_data, config, max_threads, stop, &tile_limits)?
             }
-        } else {
-            // Non-HEVC tiles: sequential decode via decode_item per tile
-            for (tile_idx, &tile_id) in tile_ids.iter().enumerate() {
-                check_stop(stop)?;
-                let tile_item = container
-                    .get_item(tile_id)
-                    .ok_or_else(|| at!(HeicError::InvalidData("Missing grid tile")))?;
-                let tile_frame = decode_item(
-                    container,
-                    &tile_item,
-                    budget.deeper(),
-                    limits,
-                    stop,
-                    max_threads,
-                )?;
-                if tile_idx == 0 {
-                    output.full_range = tile_frame.full_range;
-                    output.matrix_coeffs = tile_frame.matrix_coeffs;
-                }
-                blit_tile_to_grid(
-                    &mut output,
-                    &tile_frame,
-                    tile_idx,
-                    cols,
-                    tile_width,
-                    tile_height,
-                    output_width,
-                    output_height,
-                    chroma_format,
-                );
-            }
-        }
-    }
-
-    #[cfg(not(feature = "parallel"))]
-    {
-        let _ = max_threads; // unused without parallel feature
-        // Sequential: decode one tile, blit, drop — only 1 tile in memory at a time.
-        for (tile_idx, tile_data) in tile_data_list.iter().enumerate() {
-            check_stop(stop)?;
-            let tile_frame = if let Some(tile_config) = hevc_tile_config {
-                crate::backend::decode_one_tile(
-                    budget.backends,
-                    tile_config,
-                    tile_data,
-                    tile_width,
-                    tile_height,
-                    stop,
-                )?
-            } else {
-                // Non-HEVC tiles: look up the tile item and dispatch
-                let tile_id = tile_ids[tile_idx];
-                let tile_item = container
-                    .get_item(tile_id)
-                    .ok_or_else(|| at!(HeicError::InvalidData("Missing grid tile")))?;
-                decode_item(container, &tile_item, budget.deeper(), limits, stop, None)?
-            };
+            #[cfg(not(feature = "parallel"))]
+            Some(config) => row_data
+                .iter()
+                .map(|data| {
+                    check_stop(stop)?;
+                    crate::backend::decode_one_tile(
+                        budget.backends,
+                        config,
+                        data,
+                        grid.tile_width,
+                        grid.tile_height,
+                        stop,
+                        &tile_limits,
+                    )
+                })
+                .collect::<Result<_>>()?,
+            None => grid.tile_ids[row * cols..(row + 1) * cols]
+                .iter()
+                .map(|&tile_id| {
+                    check_stop(stop)?;
+                    let tile_item = container
+                        .get_item(tile_id)
+                        .ok_or_else(|| at!(HeicError::InvalidData("Missing grid tile")))?;
+                    decode_item(
+                        container,
+                        &tile_item,
+                        budget.deeper(),
+                        &tile_limits,
+                        stop,
+                        max_threads,
+                    )
+                })
+                .collect::<Result<_>>()?,
+        };
+        for (col, tile_frame) in tiles.iter().enumerate() {
+            let tile_idx = row * cols + col;
             if tile_idx == 0 {
                 output.full_range = tile_frame.full_range;
                 output.matrix_coeffs = tile_frame.matrix_coeffs;
             }
             blit_tile_to_grid(
                 &mut output,
-                &tile_frame,
+                tile_frame,
                 tile_idx,
-                cols,
-                tile_width,
-                tile_height,
-                output_width,
-                output_height,
+                grid.cols,
+                grid.tile_width,
+                grid.tile_height,
+                grid.width,
+                grid.height,
                 chroma_format,
             );
-            // tile_frame dropped here
         }
     }
 
@@ -1484,34 +1555,10 @@ pub(crate) fn try_decode_grid_streaming(
         return Ok(None);
     }
 
-    // Parse grid descriptor
-    let grid_data = container.get_item_data(primary_item.id)?;
-
-    if grid_data.len() < 8 {
-        return Err(at!(HeicError::InvalidData("Grid descriptor too short")));
-    }
-
-    let flags = grid_data[1];
-    let rows = grid_data[2] as u32 + 1;
-    let cols = grid_data[3] as u32 + 1;
-    let (output_width, output_height) = if (flags & 1) != 0 {
-        if grid_data.len() < 12 {
-            return Err(at!(HeicError::InvalidData(
-                "Grid descriptor too short for 32-bit dims"
-            )));
-        }
-        (
-            u32::from_be_bytes([grid_data[4], grid_data[5], grid_data[6], grid_data[7]]),
-            u32::from_be_bytes([grid_data[8], grid_data[9], grid_data[10], grid_data[11]]),
-        )
-    } else {
-        (
-            u16::from_be_bytes([grid_data[4], grid_data[5]]) as u32,
-            u16::from_be_bytes([grid_data[6], grid_data[7]]) as u32,
-        )
-    };
-
-    limits.check_dimensions(output_width, output_height)?;
+    let grid = Grid::parse(&container, &primary_item, limits)?;
+    let cols = grid.cols;
+    let (output_width, output_height) = (grid.width, grid.height);
+    let (tile_width, tile_height) = (grid.tile_width, grid.tile_height);
 
     // Check output buffer size
     let bpp = layout.bytes_per_pixel();
@@ -1530,26 +1577,13 @@ pub(crate) fn try_decode_grid_streaming(
         }));
     }
 
-    // Get tile info
-    let tile_ids = container.get_item_references(primary_item.id, FourCC::DIMG);
-    let expected_tiles = (rows * cols) as usize;
-    if tile_ids.len() != expected_tiles {
-        return Err(at!(HeicError::InvalidData("Grid tile count mismatch")));
-    }
-
-    let first_tile = container
-        .get_item(tile_ids[0])
-        .ok_or_else(|| at!(HeicError::InvalidData("Missing tile item")))?;
-
     // Streaming grid path only supports HEVC tiles
-    let tile_config = match first_tile.hevc_config.as_ref() {
+    let tile_config = match grid.first_tile.hevc_config.as_ref() {
         Some(config) => config,
         None => return Ok(None),
     };
-
-    let (tile_width, tile_height) = first_tile
-        .dimensions
-        .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
+    // The output is the caller's, so only the tile data is held alongside.
+    let tile_limits = grid.tile_limits(limits, 0)?;
 
     // Determine color conversion overrides from grid item's colr nclx
     let color_override = match container.item_nclx(primary_item.id) {
@@ -1563,16 +1597,13 @@ pub(crate) fn try_decode_grid_streaming(
 
     // Collect tile data
     check_stop(stop)?;
-    let tile_data_list: Vec<Cow<'_, [u8]>> = tile_ids
-        .iter()
-        .map(|&tid| container.get_item_data(tid))
-        .collect::<core::result::Result<_, _>>()?;
+    let tile_data_list = grid.tile_data(&container)?;
 
     // Stream tiles: decode, color-convert directly to output, drop
     #[cfg(feature = "parallel")]
     {
         let cols_usize = cols as usize;
-        for row in 0..rows {
+        for row in 0..grid.rows {
             let row_start = row as usize * cols_usize;
             let row_end = row_start + cols_usize;
             let row_tiles = decode_tiles_parallel(
@@ -1580,6 +1611,7 @@ pub(crate) fn try_decode_grid_streaming(
                 tile_config,
                 max_threads,
                 stop,
+                &tile_limits,
             )?;
 
             for (col, mut tile_frame) in row_tiles.into_iter().enumerate() {
@@ -1623,6 +1655,7 @@ pub(crate) fn try_decode_grid_streaming(
                 tile_width,
                 tile_height,
                 stop,
+                &tile_limits,
             )?;
             if let Some((fr, mc)) = color_override {
                 tile_frame.full_range = fr;
@@ -1704,55 +1737,18 @@ pub(crate) fn try_decode_grid_to_sink(
         return Ok(None);
     }
 
-    // Parse grid descriptor
-    let grid_data = container.get_item_data(primary_item.id)?;
-
-    if grid_data.len() < 8 {
-        return Err(at!(HeicError::InvalidData("Grid descriptor too short")));
-    }
-
-    let flags = grid_data[1];
-    let rows = grid_data[2] as u32 + 1;
-    let cols = grid_data[3] as u32 + 1;
-    let (output_width, output_height) = if (flags & 1) != 0 {
-        if grid_data.len() < 12 {
-            return Err(at!(HeicError::InvalidData(
-                "Grid descriptor too short for 32-bit dims"
-            )));
-        }
-        (
-            u32::from_be_bytes([grid_data[4], grid_data[5], grid_data[6], grid_data[7]]),
-            u32::from_be_bytes([grid_data[8], grid_data[9], grid_data[10], grid_data[11]]),
-        )
-    } else {
-        (
-            u16::from_be_bytes([grid_data[4], grid_data[5]]) as u32,
-            u16::from_be_bytes([grid_data[6], grid_data[7]]) as u32,
-        )
-    };
-
-    limits.check_dimensions(output_width, output_height)?;
-
-    // Get tile info
-    let tile_ids = container.get_item_references(primary_item.id, FourCC::DIMG);
-    let expected_tiles = (rows * cols) as usize;
-    if tile_ids.len() != expected_tiles {
-        return Err(at!(HeicError::InvalidData("Grid tile count mismatch")));
-    }
-
-    let first_tile = container
-        .get_item(tile_ids[0])
-        .ok_or_else(|| at!(HeicError::InvalidData("Missing tile item")))?;
+    let grid = Grid::parse(&container, &primary_item, limits)?;
+    let (rows, cols) = (grid.rows, grid.cols);
+    let (output_width, output_height) = (grid.width, grid.height);
+    let (tile_width, tile_height) = (grid.tile_width, grid.tile_height);
 
     // Streaming grid path only supports HEVC tiles
-    let tile_config = match first_tile.hevc_config.as_ref() {
+    let tile_config = match grid.first_tile.hevc_config.as_ref() {
         Some(config) => config,
         None => return Ok(None),
     };
-
-    let (tile_width, tile_height) = first_tile
-        .dimensions
-        .ok_or_else(|| at!(HeicError::InvalidData("Missing tile dimensions")))?;
+    // The strips are the sink's, so only the tile data is held alongside.
+    let tile_limits = grid.tile_limits(limits, 0)?;
 
     // Determine color conversion overrides from grid item's colr nclx
     let color_override = match container.item_nclx(primary_item.id) {
@@ -1766,10 +1762,7 @@ pub(crate) fn try_decode_grid_to_sink(
 
     // Collect tile data
     check_stop(stop)?;
-    let tile_data_list: Vec<Cow<'_, [u8]>> = tile_ids
-        .iter()
-        .map(|&tid| container.get_item_data(tid))
-        .collect::<core::result::Result<_, _>>()?;
+    let tile_data_list = grid.tile_data(&container)?;
 
     let bpp = layout.bytes_per_pixel();
 
@@ -1797,6 +1790,7 @@ pub(crate) fn try_decode_grid_to_sink(
             tile_config,
             max_threads,
             stop,
+            &tile_limits,
         )?;
 
         #[cfg(not(feature = "parallel"))]
@@ -1805,9 +1799,15 @@ pub(crate) fn try_decode_grid_to_sink(
             tile_data_list[row_start..row_end]
                 .iter()
                 .map(|tile_data| {
-                    crate::hevc::decode_with_config(tile_config, tile_data)
-                        .map_err(crate::error::hevc_at)
-                        .at()
+                    crate::backend::decode_one_tile(
+                        backends,
+                        tile_config,
+                        tile_data,
+                        tile_width,
+                        tile_height,
+                        stop,
+                        &tile_limits,
+                    )
                 })
                 .collect::<Result<_>>()?
         };
@@ -1994,11 +1994,10 @@ fn decode_alpha_plane(
     let alpha_item = container.get_item(alpha_id)?;
     let alpha_data = container.get_item_data(alpha_id).ok()?;
 
-    // Check limits on alpha image dimensions before decoding
+    // `limits` already leaves out the primary frame and the alpha plane, and
+    // the decoder checks the alpha frame against it at its coded size.
     if let Some((w, h)) = alpha_item.dimensions {
         limits.check_dimensions(w, h).ok()?;
-        let estimated = DecoderConfig::estimate_memory(w, h, PixelLayout::Rgba8);
-        limits.check_memory(estimated).ok()?;
     }
 
     check_stop(stop).ok()?;
@@ -2008,7 +2007,8 @@ fn decode_alpha_plane(
     let alpha_frame = match alpha_item.hevc_config.as_ref() {
         Some(config) => {
             let (w, h) = alpha_item.dimensions.unwrap_or((0, 0));
-            crate::backend::decode_one_tile(backends, config, &alpha_data, w, h, stop).ok()?
+            crate::backend::decode_one_tile(backends, config, &alpha_data, w, h, stop, limits)
+                .ok()?
         }
         None => decode_av1_alpha(&alpha_item, &alpha_data, limits, stop)?,
     };
@@ -2186,10 +2186,11 @@ fn decode_gainmap_image_item(
         container,
         gainmap_item,
         DecodeBudget::root(&counter, backends),
-        &Limits::default(),
+        &DEFAULT_LIMITS,
         &Unstoppable,
         None,
     )?;
+    check_output(&DEFAULT_LIMITS, &frame, 1)?;
 
     let width = frame.cropped_width();
     let height = frame.cropped_height();
@@ -2366,6 +2367,7 @@ pub(crate) fn decode_thumbnail(
         stop,
         None,
     )?;
+    check_output(&DEFAULT_LIMITS, &frame, layout.bytes_per_pixel() as u64)?;
 
     let width = frame.cropped_width();
     let height = frame.cropped_height();
@@ -2493,10 +2495,11 @@ pub(crate) fn decode_depth(data: &[u8], backends: &[crate::Backend]) -> Result<c
         &container,
         &depth_item,
         DecodeBudget::root(&counter, backends),
-        &Limits::default(),
+        &DEFAULT_LIMITS,
         &Unstoppable,
         None,
     )?;
+    check_output(&DEFAULT_LIMITS, &frame, 2)?;
 
     let width = frame.cropped_width();
     let height = frame.cropped_height();
@@ -2553,10 +2556,11 @@ pub(crate) fn decode_auxiliary_item(
         &container,
         &item,
         DecodeBudget::root(&counter, backends),
-        &Limits::default(),
+        &DEFAULT_LIMITS,
         &Unstoppable,
         None,
     )?;
+    check_output(&DEFAULT_LIMITS, &frame, layout.bytes_per_pixel() as u64)?;
 
     let width = frame.cropped_width();
     let height = frame.cropped_height();
@@ -2594,10 +2598,11 @@ fn decode_aux_to_grayscale(
         container,
         &item,
         DecodeBudget::root(&counter, backends),
-        &Limits::default(),
+        &DEFAULT_LIMITS,
         &Unstoppable,
         None,
     )?;
+    check_output(&DEFAULT_LIMITS, &frame, 1)?;
 
     let width = frame.cropped_width();
     let height = frame.cropped_height();

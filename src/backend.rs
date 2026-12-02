@@ -268,9 +268,12 @@ impl HevcBackend for RustBackend {
 /// short-circuit.
 ///
 /// Fast path: when `backends == [Backend::Rust]` and `backend-rust` is
-/// compiled in, calls `crate::hevc::decode_with_config` directly without
-/// constructing a trait object — avoids the Box allocation on the hot
+/// compiled in, calls `crate::hevc::decode_with_config_limited` directly
+/// without constructing a trait object — avoids the Box allocation on the hot
 /// per-tile path in the common case.
+///
+/// The picture is held to `limits` at the coded size its SPS gives, which can
+/// be larger than the `width` × `height` the container declares.
 pub(crate) fn decode_one_tile(
     backends: &[Backend],
     config: &HevcDecoderConfig,
@@ -278,6 +281,7 @@ pub(crate) fn decode_one_tile(
     width: u32,
     height: u32,
     stop: &dyn Stop,
+    limits: &crate::Limits,
 ) -> Result<DecodedFrame> {
     if backends.is_empty() {
         return Err(at!(HeicError::NoBackendSelected));
@@ -287,13 +291,8 @@ pub(crate) fn decode_one_tile(
     // HvccParams construction entirely.
     #[cfg(feature = "backend-rust")]
     if backends.len() == 1 && backends[0] == Backend::Rust {
-        // Convert the located decoder error to `At<HeicError>` at this
-        // boundary, appending this frame (`.at()`) so the trace reads
-        // decoder-origin → here → caller (#25).
         let _ = (width, height);
-        return crate::hevc::decode_with_config_stop(config, image_data, stop)
-            .map_err(crate::error::hevc_at)
-            .at();
+        return crate::hevc::decode_with_config_limited(config, image_data, stop, limits).at();
     }
 
     // Slow path: build the HvccParams view once and walk the allowlist.
@@ -348,9 +347,7 @@ pub(crate) fn decode_one_tile(
         #[cfg(feature = "backend-rust")]
         if b == Backend::Rust {
             // Fast path even when Rust is mid-allowlist — bypass trait.
-            return crate::hevc::decode_with_config_stop(config, image_data, stop)
-                .map_err(crate::error::hevc_at)
-                .at();
+            return crate::hevc::decode_with_config_limited(config, image_data, stop, limits).at();
         }
         let mut inst = b.instance();
         if !inst.is_available() {
@@ -360,6 +357,13 @@ pub(crate) fn decode_one_tile(
             )));
             continue;
         }
+        // A native backend hands back a frame at the coded size.
+        limits.check_dimensions(coded_width, coded_height)?;
+        limits.check_memory(crate::hevc::frame_bytes(
+            coded_width,
+            coded_height,
+            config.chroma_format,
+        ))?;
         match inst.decode_hevc(&params, image_data, stop) {
             Ok(frame) => return Ok(frame),
             Err(BackendError::LimitsExceeded(m)) => {

@@ -81,21 +81,121 @@ pub fn decode_with_config_stop(
     if stop.should_stop() {
         return Err(at!(HevcError::Cancelled(enough::StopReason::Cancelled)));
     }
-    let mut nal_units = Vec::new();
+    decode_nal_units(&config_nal_units(config, image_data)?, stop)
+}
 
-    // Parse parameter sets from hvcC
-    for nal_data in &config.nal_units {
-        if let Ok(nal) = bitstream::parse_single_nal(nal_data) {
-            nal_units.push(nal);
-        }
-    }
+/// Same as [`decode_with_config_stop`], but the picture is held to `limits`
+/// at its coded size before anything is allocated for it.
+pub(crate) fn decode_with_config_limited(
+    config: &HevcDecoderConfig,
+    image_data: &[u8],
+    stop: &dyn enough::Stop,
+    limits: &crate::Limits,
+) -> crate::Result<DecodedFrame> {
+    crate::error::check_stop(stop)?;
+    let nal_units = config_nal_units(config, image_data).map_err(crate::error::hevc_at)?;
+    decode_nal_units_limited(&nal_units, stop, limits)
+}
 
-    // Parse slice data with correct length size
+/// Same as [`decode`] for an Annex B or length-prefixed stream, held to
+/// `limits` like [`decode_with_config_limited`].
+pub(crate) fn decode_limited(data: &[u8], limits: &crate::Limits) -> crate::Result<DecodedFrame> {
+    let nal_units = bitstream::parse_nal_units(data).map_err(crate::error::hevc_at)?;
+    decode_nal_units_limited(&nal_units, &enough::Unstoppable, limits)
+}
+
+fn decode_nal_units_limited(
+    nal_units: &[bitstream::NalUnit<'_>],
+    stop: &dyn enough::Stop,
+    limits: &crate::Limits,
+) -> crate::Result<DecodedFrame> {
+    let (sps, pps) = parameter_sets(nal_units).map_err(crate::error::hevc_at)?;
+    limits.check_dimensions(
+        sps.pic_width_in_luma_samples,
+        sps.pic_height_in_luma_samples,
+    )?;
+    // The NAL units are unescaped copies of the item's data, held throughout.
+    let nal_bytes: usize = nal_units
+        .iter()
+        .map(|n| n.payload.len() + n.ep_byte_positions.len() * core::mem::size_of::<usize>())
+        .sum();
+    limits.check_memory(decode_bytes(&sps).saturating_add(nal_bytes as u64))?;
+    decode_picture(nal_units, &sps, &pps, stop).map_err(crate::error::hevc_at)
+}
+
+/// The hvcC's parameter sets followed by the item's own NAL units.
+fn config_nal_units<'a>(
+    config: &'a HevcDecoderConfig,
+    image_data: &'a [u8],
+) -> Result<Vec<bitstream::NalUnit<'a>>> {
+    let mut nal_units: Vec<_> = config
+        .nal_units
+        .iter()
+        .filter_map(|nal_data| bitstream::parse_single_nal(nal_data).ok())
+        .collect();
     let length_size = config.length_size_minus_one as usize + 1;
-    let mut slice_nals = bitstream::parse_length_prefixed_ext(image_data, length_size)?;
-    nal_units.append(&mut slice_nals);
+    nal_units.append(&mut bitstream::parse_length_prefixed_ext(
+        image_data,
+        length_size,
+    )?);
+    Ok(nal_units)
+}
 
-    decode_nal_units(&nal_units, stop)
+/// What decoding a picture coded with this hvcC allocates at its peak, from
+/// its last SPS, or `None` when it has none that parses. The item's own data
+/// can carry a later SPS, which the decode itself checks.
+pub(crate) fn config_decode_bytes(config: &HevcDecoderConfig) -> Option<u64> {
+    config
+        .nal_units
+        .iter()
+        .rev()
+        .filter_map(|nal_data| bitstream::parse_single_nal(nal_data).ok())
+        .filter(|nal| nal.nal_type == bitstream::NalType::SpsNut)
+        .find_map(|nal| params::parse_sps(&nal.payload).ok())
+        .map(|sps| decode_bytes(&sps))
+}
+
+/// What [`DecodedFrame::with_params`] allocates for a frame of this size: its
+/// `u16` planes, and a deblocking flag and QP byte for each 4×4 block.
+pub(crate) fn frame_bytes(width: u32, height: u32, chroma_format: u8) -> u64 {
+    let (w, h) = (u64::from(width), u64::from(height));
+    let chroma = match chroma_format {
+        0 => 0,
+        2 => w.div_ceil(2) * h,
+        3 => w * h,
+        _ => w.div_ceil(2) * h.div_ceil(2),
+    };
+    (w * h + 2 * chroma) * 2 + w.div_ceil(4) * h.div_ceil(4) * 2
+}
+
+/// What decoding one picture with this SPS allocates at its peak: the frame,
+/// the maps each slice keeps for the whole picture, and the copy of the
+/// planes SAO reads from while it filters them.
+fn decode_bytes(sps: &params::Sps) -> u64 {
+    let (width, height) = (
+        sps.pic_width_in_luma_samples,
+        sps.pic_height_in_luma_samples,
+    );
+    let frame = frame_bytes(width, height, sps.chroma_format_idc);
+    let blocks = |log2_size: u8| {
+        let size = 1u64 << log2_size;
+        u64::from(width).div_ceil(size) * u64::from(height).div_ceil(size)
+    };
+    let min_cb = sps.log2_min_cb_size();
+    let per_pu =
+        2 + core::mem::size_of::<slice::PredMode>() + core::mem::size_of::<inter::PbMotion>();
+    let ctbs = u64::from(sps.pic_width_in_ctbs()) * u64::from(sps.pic_height_in_ctbs());
+    let maps = blocks(min_cb)
+        + blocks(min_cb.saturating_sub(1)) * per_pu as u64
+        + blocks(sps.log2_min_tb_size())
+        + blocks(2)
+        + ctbs * core::mem::size_of::<sao::SaoInfo>() as u64;
+    let sao_copy = if sps.sample_adaptive_offset_enabled_flag {
+        frame - u64::from(width).div_ceil(4) * u64::from(height).div_ceil(4) * 2
+    } else {
+        0
+    };
+    frame + maps + sao_copy
 }
 
 /// Get image info from HEIC config
@@ -121,6 +221,13 @@ fn decode_nal_units(
     nal_units: &[bitstream::NalUnit<'_>],
     stop: &dyn enough::Stop,
 ) -> Result<DecodedFrame> {
+    let (sps, pps) = parameter_sets(nal_units)?;
+    decode_picture(nal_units, &sps, &pps, stop)
+}
+
+/// The last SPS and PPS among `nal_units`, once the SPS's size is one a
+/// frame can be allocated for.
+fn parameter_sets(nal_units: &[bitstream::NalUnit<'_>]) -> Result<(params::Sps, params::Pps)> {
     // Find and parse parameter sets
     let mut _vps = None;
     let mut sps = None;
@@ -159,7 +266,15 @@ fn decode_nal_units(
             msg: alloc::format!("dimensions {}x{} overflow u32", w, h),
         }));
     }
+    Ok((sps, pps))
+}
 
+fn decode_picture(
+    nal_units: &[bitstream::NalUnit<'_>],
+    sps: &params::Sps,
+    pps: &params::Pps,
+    stop: &dyn enough::Stop,
+) -> Result<DecodedFrame> {
     // Create frame buffer with actual bit depth and chroma format from SPS
     let mut frame = DecodedFrame::with_params(
         sps.pic_width_in_luma_samples,
@@ -198,7 +313,7 @@ fn decode_nal_units(
     // Decode slice data (base layer only — skip enhancement layer NALs in L-HEVC streams)
     for nal in nal_units {
         if nal.nal_type.is_slice() && nal.nuh_layer_id == 0 {
-            decode_slice(nal, &sps, &pps, &mut frame, stop)?;
+            decode_slice(nal, sps, pps, &mut frame, stop)?;
         }
     }
 

@@ -18,6 +18,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ### Fixed
 
+- `Limits` now hold every frame a decode allocates at its real size, before it's allocated. An HEVC picture is checked at the coded size its SPS gives (from the hvcC or the item's own data) against what decoding it allocates at its peak, not the `ispe` the container declares, so a small `ispe` can no longer front a 16384×16384 frame. Grid tiles are held to the caller's limits on all four grid paths, sharing what's left after the output and the tile data between a row's tiles. Grid outputs, overlay canvases, AV1 and uncompressed frames, alpha, mirrors and rotations are checked before they're allocated. `decode_grid` decodes a row of tiles at a time instead of every tile before blitting. A grid whose listed tile data adds up to more than the file is refused before it's gathered. Gain maps, thumbnails, depth and auxiliary images use the default limits rather than none. The `ispe` memory estimate is gone, as the checks it stood in for now see the real sizes. Tests: `tests/memory_limits.rs`.
+
 - ICC is now the color authority when a `prof` box and `nclx` are both present, matching zenavif and every color-managed reader measured. `nclx` stays available for the matrix and range.
 
 ### Dependency compatibility
