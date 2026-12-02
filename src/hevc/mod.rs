@@ -366,9 +366,10 @@ fn decode_picture(
     }
 
     // Decode slice data (base layer only — skip enhancement layer NALs in L-HEVC streams)
+    let mut decoded_to = 0;
     for nal in nal_units {
         if nal.nal_type.is_slice() && nal.nuh_layer_id == 0 {
-            decode_slice(nal, sps, pps, &mut frame, stop, budget)?;
+            decoded_to = decode_slice(nal, sps, pps, &mut frame, stop, budget, decoded_to)?;
         }
     }
 
@@ -530,6 +531,8 @@ struct CurrentPicture {
     ref_poc: [[i32; inter::MAX_NUM_REF_PICS]; 2],
     /// Deferred loop filter parameters (applied when picture is complete)
     loop_filter: Option<LoopFilterParams>,
+    /// Where its slices so far stopped, in tile scan
+    decoded_to: u32,
 }
 
 /// Parameters needed to apply loop filters after all slices are decoded
@@ -736,6 +739,7 @@ impl VideoDecoder {
                 maps: None, // First slice will initialize maps; subsequent slices inherit them
                 ref_poc: [[0i32; inter::MAX_NUM_REF_PICS]; 2],
                 loop_filter: None,
+                decoded_to: 0,
             });
         } else {
             // Continuation slice: use current picture's POC
@@ -928,7 +932,7 @@ impl VideoDecoder {
         // The multi-frame video decoder path does not currently surface a
         // `Stop`; cancellation is plumbed through the still-image HEIC path
         // (`decode_with_config_stop` → `decode_nal_units` → free `decode_slice`).
-        ctx.decode_slice(&mut pic.frame, &enough::Unstoppable)?;
+        pic.decoded_to = ctx.decode_slice(&mut pic.frame, &enough::Unstoppable, pic.decoded_to)?;
 
         // Store loop filter parameters (deferred until all slices are decoded)
         // Each slice may have different deblocking offsets; the last slice's
@@ -1078,6 +1082,9 @@ fn apply_loop_filters(
 ///
 /// `stop` is checked periodically inside the CTU loop so a large single-tile
 /// frame can be cancelled mid-decode.
+///
+/// A slice starting before `resume_at`, where the picture's earlier slices
+/// stopped, is refused. Returns where this one stopped.
 fn decode_slice(
     nal: &bitstream::NalUnit<'_>,
     sps: &params::Sps,
@@ -1085,7 +1092,8 @@ fn decode_slice(
     frame: &mut DecodedFrame,
     stop: &dyn enough::Stop,
     budget: &Budget,
-) -> Result<()> {
+    resume_at: u32,
+) -> Result<u32> {
     // Everything the slice holds while it decodes, from its header's entry
     // points to its maps, given back once it's done.
     let escapes = core::mem::size_of::<u32>() * nal.ep_byte_positions.len();
@@ -1106,9 +1114,10 @@ fn decode_slice(
         &nal.ep_byte_positions,
         data_offset,
     )?);
-    ctx.decode_slice(frame, stop)?;
+    let decoded_to = ctx.decode_slice(frame, stop, resume_at)?;
 
-    apply_loop_filters(&slice_header, sps, pps, &ctx, frame, budget)
+    apply_loop_filters(&slice_header, sps, pps, &ctx, frame, budget)?;
+    Ok(decoded_to)
 }
 
 #[cfg(test)]

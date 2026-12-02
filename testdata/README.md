@@ -24,3 +24,9 @@ auxiliary image and XMP gain map metadata.
 ### `synthetic/`
 
 Generated test images at various quality levels. No third-party license applies.
+
+### `slices/`
+
+`four.hevc` is a 256x256 intra still from ffmpeg's `testsrc2`, coded by x265 as four slices
+(`-x265-params slices=4:keyint=1`, with WPP, which x265 needs for more than one). No
+third-party license applies.

@@ -764,11 +764,16 @@ impl<'a> SliceContext<'a> {
     /// single-tile intra frame can be cancelled mid-decode; on cancellation
     /// this returns [`HevcError::Cancelled`]. Pass [`enough::Unstoppable`]
     /// when cancellation is not needed.
+    ///
+    /// `resume_at` is where the picture's earlier slices stopped, in tile
+    /// scan, and a slice that starts before it is refused, so no CTB is
+    /// decoded twice. Returns where this slice stopped.
     pub fn decode_slice(
         &mut self,
         frame: &mut DecodedFrame,
         stop: &dyn enough::Stop,
-    ) -> Result<()> {
+        resume_at: u32,
+    ) -> Result<u32> {
         // Initialize CABAC tracker for debugging
         debug::init_tracker();
 
@@ -849,6 +854,12 @@ impl<'a> SliceContext<'a> {
         } else {
             start_addr
         };
+        if tile_scan_pos < resume_at {
+            return Err(at!(HevcError::InvalidBitstream(
+                "slice starts on CTBs an earlier slice decoded",
+            )));
+        }
+        let start_ts = tile_scan_pos;
 
         #[cfg(feature = "std")]
         if tile_debug {
@@ -1188,7 +1199,7 @@ impl<'a> SliceContext<'a> {
         if DEBUG_TRACE {
             debug::print_tracker_summary();
         }
-        Ok(())
+        Ok(start_ts + ctu_count)
     }
 
     /// Decode a single CTU (Coding Tree Unit)
