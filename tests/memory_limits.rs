@@ -1184,6 +1184,40 @@ fn size_limits_apply_to_the_cropped_picture() {
     }
 }
 
+/// Five tiles that each declare twice the grid's width leave all but the
+/// first wholly past its right edge, and five declaring 2^30 wide put their
+/// offsets past `u32`. Every path decodes them without panicking.
+#[test]
+fn tiles_placed_past_the_grid_are_left_out() {
+    let _s = serial();
+    let t = Tile::new();
+    let nals = t.nals();
+    let one = [t.data.as_slice()];
+    let mut unlimited = Limits::default();
+    unlimited.max_width = None;
+    unlimited.max_height = None;
+    unlimited.max_pixels = None;
+    unlimited.max_memory_bytes = None;
+    for (tile_w, limits) in [(t.width * 2, Limits::default()), (1 << 30, unlimited)] {
+        let file = GridSpec {
+            tile_w,
+            w: t.width,
+            ..GridSpec::of(&t, &nals, &one, 1, 5)
+        }
+        .build(&t);
+        for path in PATHS {
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_by(path, &file, &limits).0
+            }));
+            assert_eq!(
+                out.as_deref().ok(),
+                Some("Ok"),
+                "{path} with tiles {tile_w} wide"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Looking items up
 // ---------------------------------------------------------------------------

@@ -1514,6 +1514,19 @@ fn decode_grid(
     Ok(Metered::new(output, output_charge))
 }
 
+/// Where the `index`th grid tile's `visible` samples land along one axis of
+/// an output `output` long: the first one and how many fit, or `None` when
+/// the tile starts past the output, including offsets past `u32`.
+pub(crate) fn tile_span(
+    index: u32,
+    tile_size: u32,
+    visible: u32,
+    output: u32,
+) -> Option<(u32, u32)> {
+    let start = index.checked_mul(tile_size).filter(|&s| s < output)?;
+    Some((start, visible.min(output - start)))
+}
+
 /// Copy a single decoded tile into the correct position in the output grid frame.
 #[allow(clippy::too_many_arguments)]
 fn blit_tile_to_grid(
@@ -1529,14 +1542,12 @@ fn blit_tile_to_grid(
 ) {
     let tile_row = tile_idx as u32 / cols;
     let tile_col = tile_idx as u32 % cols;
-    let dst_x = tile_col * tile_width;
-    let dst_y = tile_row * tile_height;
-
-    // Luma: copy visible portion (clamp to output dimensions)
-    let copy_w = tile.cropped_width().min(output_width.saturating_sub(dst_x));
-    let copy_h = tile
-        .cropped_height()
-        .min(output_height.saturating_sub(dst_y));
+    let (Some((dst_x, copy_w)), Some((dst_y, copy_h))) = (
+        tile_span(tile_col, tile_width, tile.cropped_width(), output_width),
+        tile_span(tile_row, tile_height, tile.cropped_height(), output_height),
+    ) else {
+        return;
+    };
 
     let src_y_start = tile.crop_top;
     let src_x_start = tile.crop_left;
@@ -1700,19 +1711,21 @@ pub(crate) fn try_decode_grid_streaming(
             )?;
 
             for (col, mut tile_frame) in row_tiles.into_iter().enumerate() {
-                let tile_idx = row as usize * cols_usize + col;
                 if let Some((fr, mc)) = color_override {
                     tile_frame.full_range = fr;
                     tile_frame.matrix_coeffs = mc;
                 }
-                let dst_x = col as u32 * tile_width;
-                let dst_y = row * tile_height;
-                let copy_w = tile_frame
-                    .cropped_width()
-                    .min(output_width.saturating_sub(dst_x));
-                let copy_h = tile_frame
-                    .cropped_height()
-                    .min(output_height.saturating_sub(dst_y));
+                let (Some((dst_x, copy_w)), Some((dst_y, copy_h))) = (
+                    tile_span(
+                        col as u32,
+                        tile_width,
+                        tile_frame.cropped_width(),
+                        output_width,
+                    ),
+                    tile_span(row, tile_height, tile_frame.cropped_height(), output_height),
+                ) else {
+                    continue;
+                };
                 convert_tile_to_output(
                     &tile_frame,
                     output,
@@ -1723,7 +1736,6 @@ pub(crate) fn try_decode_grid_streaming(
                     copy_h,
                     output_width,
                 );
-                let _ = tile_idx; // suppress unused warning
             }
         }
     }
@@ -1748,14 +1760,22 @@ pub(crate) fn try_decode_grid_streaming(
             }
             let tile_col = tile_idx as u32 % cols;
             let tile_row = tile_idx as u32 / cols;
-            let dst_x = tile_col * tile_width;
-            let dst_y = tile_row * tile_height;
-            let copy_w = tile_frame
-                .cropped_width()
-                .min(output_width.saturating_sub(dst_x));
-            let copy_h = tile_frame
-                .cropped_height()
-                .min(output_height.saturating_sub(dst_y));
+            let (Some((dst_x, copy_w)), Some((dst_y, copy_h))) = (
+                tile_span(
+                    tile_col,
+                    tile_width,
+                    tile_frame.cropped_width(),
+                    output_width,
+                ),
+                tile_span(
+                    tile_row,
+                    tile_height,
+                    tile_frame.cropped_height(),
+                    output_height,
+                ),
+            ) else {
+                continue;
+            };
             convert_tile_to_output(
                 &tile_frame,
                 output,
@@ -1902,10 +1922,14 @@ pub(crate) fn try_decode_grid_to_sink(
                 tile_frame.full_range = fr;
                 tile_frame.matrix_coeffs = mc;
             }
-            let dst_x = col as u32 * tile_width;
-            let copy_w = tile_frame
-                .cropped_width()
-                .min(output_width.saturating_sub(dst_x));
+            let Some((dst_x, copy_w)) = tile_span(
+                col as u32,
+                tile_width,
+                tile_frame.cropped_width(),
+                output_width,
+            ) else {
+                continue;
+            };
             let copy_h = tile_frame.cropped_height().min(strip_h);
 
             // Write into the strip buffer (y=0 within the strip)

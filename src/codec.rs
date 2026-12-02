@@ -1501,10 +1501,14 @@ impl HeicStreamDecoder {
                 tile_frame.matrix_coeffs = mc;
             }
 
-            let dst_x = col as u32 * grid.tile_width;
-            let copy_w = tile_frame
-                .cropped_width()
-                .min(grid.output_width.saturating_sub(dst_x));
+            let Some((dst_x, copy_w)) = crate::decode::tile_span(
+                col as u32,
+                grid.tile_width,
+                tile_frame.cropped_width(),
+                grid.output_width,
+            ) else {
+                continue;
+            };
             let copy_h = tile_frame.cropped_height().min(strip_h);
 
             crate::decode::convert_tile_to_output(
