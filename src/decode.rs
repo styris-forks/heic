@@ -255,6 +255,30 @@ pub(crate) fn check_output(
     limits.check_memory(held_bytes(frame).saturating_add(pixels.saturating_mul(bytes_per_pixel)))
 }
 
+/// How many rows of a grid's tiles decode at once, and the limits each tile
+/// decodes under then, from [`Grid::bands`].
+pub(crate) struct Bands {
+    pub(crate) rows: usize,
+    pub(crate) limits: Limits,
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    one_row: Limits,
+}
+
+impl Bands {
+    /// Goes back to a row at a time after a band's tiles were refused for
+    /// a limit together, so the band is decoded again as a single thread
+    /// would, which gets the same answer. False if it already was.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn narrow_after(&mut self, error: &whereat::At<HeicError>) -> bool {
+        if self.rows == 1 || !matches!(error.error(), HeicError::LimitExceeded(_)) {
+            return false;
+        }
+        self.rows = 1;
+        self.limits = self.one_row.clone();
+        true
+    }
+}
+
 /// A grid item's layout, read with the checks every way of decoding a grid
 /// shares.
 pub(crate) struct Grid<'c> {
@@ -363,6 +387,48 @@ impl<'c> Grid<'c> {
             tile_limits.check_memory(bytes)?;
         }
         Ok(tile_limits)
+    }
+
+    /// How many rows of tiles to decode at once, and the limits each tile
+    /// decodes under then: enough rows to give each of the pool's threads a
+    /// tile, as many as fit what's left of the limit beside `held`. A grid
+    /// refused for one row is refused the same however many threads there are.
+    pub(crate) fn bands(
+        &self,
+        limits: &Limits,
+        held: u64,
+        max_threads: Option<usize>,
+    ) -> Result<Bands> {
+        let one_row = self.tile_limits(limits, held)?;
+        #[cfg(feature = "parallel")]
+        let threads = max_threads.unwrap_or_else(rayon::current_num_threads);
+        #[cfg(not(feature = "parallel"))]
+        let threads = {
+            let _ = max_threads;
+            1usize
+        };
+        let cols = self.cols as usize;
+        let wanted = threads.div_ceil(cols).clamp(1, self.rows as usize);
+        let tile_bytes = self
+            .first_tile
+            .hevc_config
+            .and_then(crate::hevc::config_decode_bytes);
+        for rows in (2..=wanted).rev() {
+            let shared =
+                limits.share(held.saturating_add(self.tile_bytes), (cols * rows) as u64)?;
+            if tile_bytes.is_none_or(|bytes| shared.check_memory(bytes).is_ok()) {
+                return Ok(Bands {
+                    rows,
+                    limits: shared,
+                    one_row,
+                });
+            }
+        }
+        Ok(Bands {
+            rows: 1,
+            limits: one_row.clone(),
+            one_row,
+        })
     }
 
     /// Every listing's tile data copied out of the file, to keep after the
@@ -1427,7 +1493,13 @@ fn decode_grid(
     };
 
     let output_bytes = crate::hevc::frame_bytes(grid.width, grid.height, chroma_format);
-    let tile_limits = grid.tile_limits(limits, output_bytes)?;
+    // HEVC tiles decode in parallel, so as many rows as keep the pool busy.
+    #[cfg_attr(not(feature = "parallel"), allow(unused_mut))]
+    let mut bands = if first_tile.hevc_config.is_some() {
+        grid.bands(limits, output_bytes, max_threads)?
+    } else {
+        grid.bands(limits, output_bytes, Some(1))?
+    };
     let output_charge = limits.budget.charge(output_bytes)?;
     let mut output =
         crate::hevc::DecodedFrame::with_params(grid.width, grid.height, bit_depth, chroma_format)
@@ -1443,17 +1515,28 @@ fn decode_grid(
     };
     let cols = grid.cols as usize;
 
-    // A row of tiles at a time, blitted and dropped before the next row, so
-    // the output and one row are the most held at once.
-    for row in 0..grid.rows as usize {
-        let row_data = || &tile_data[row * cols..(row + 1) * cols];
+    // A band of rows of tiles at a time, blitted and dropped before the
+    // next, so the output and one band are the most held at once.
+    let rows = grid.rows as usize;
+    let mut first = 0;
+    while first < rows {
+        let span = first * cols..(first + bands.rows).min(rows) * cols;
+        first = span.end / cols;
+        let band_data = || &tile_data[span.clone()];
+        let tile_limits = &bands.limits;
         let tiles: Vec<Frame> = match first_tile.hevc_config {
             #[cfg(feature = "parallel")]
             Some(config) => {
-                decode_tiles_parallel(row_data(), config, max_threads, stop, &tile_limits)?
+                match decode_tiles_parallel(band_data(), config, max_threads, stop, tile_limits) {
+                    Err(e) if bands.narrow_after(&e) => {
+                        first = span.start / cols;
+                        continue;
+                    }
+                    tiles => tiles?,
+                }
             }
             #[cfg(not(feature = "parallel"))]
-            Some(config) => row_data()
+            Some(config) => band_data()
                 .iter()
                 .map(|data| {
                     check_stop(stop)?;
@@ -1464,11 +1547,11 @@ fn decode_grid(
                         grid.tile_width,
                         grid.tile_height,
                         stop,
-                        &tile_limits,
+                        tile_limits,
                     )
                 })
                 .collect::<Result<_>>()?,
-            None => grid.tile_ids[row * cols..(row + 1) * cols]
+            None => grid.tile_ids[span.clone()]
                 .iter()
                 .map(|&tile_id| {
                     check_stop(stop)?;
@@ -1479,15 +1562,15 @@ fn decode_grid(
                         container,
                         &tile_item,
                         budget.deeper(),
-                        &tile_limits,
+                        tile_limits,
                         stop,
                         max_threads,
                     )
                 })
                 .collect::<Result<_>>()?,
         };
-        for (col, tile_frame) in tiles.iter().enumerate() {
-            let tile_idx = row * cols + col;
+        for (k, tile_frame) in tiles.iter().enumerate() {
+            let tile_idx = span.start + k;
             if tile_idx == 0 {
                 output.full_range = tile_frame.full_range;
                 output.matrix_coeffs = tile_frame.matrix_coeffs;
@@ -1929,7 +2012,8 @@ pub(crate) fn try_decode_grid_streaming(
     };
     let own = matches!(output, GridOutput::Own(_));
     let held = placing + if own { required as u64 } else { 0 };
-    let tile_limits = grid.tile_limits(limits, held)?;
+    #[cfg_attr(not(feature = "parallel"), allow(unused_mut))]
+    let mut bands = grid.bands(limits, held, max_threads)?;
     let output: &mut [u8] = match output {
         GridOutput::Caller(buf) => buf,
         GridOutput::Own(slot) => {
@@ -1967,17 +2051,21 @@ pub(crate) fn try_decode_grid_streaming(
     };
 
     #[cfg(feature = "parallel")]
-    for row in 0..grid.rows as usize {
-        let start = row * cols;
-        let tiles = decode_tiles_parallel(
-            &tile_data_list[start..start + cols],
-            tile_config,
-            max_threads,
-            stop,
-            &tile_limits,
-        )?;
-        for (col, tile) in tiles.into_iter().enumerate() {
-            put(start + col, tile)?;
+    {
+        let mut first = 0;
+        while first < grid.rows as usize {
+            let start = first * cols;
+            let end = (first + bands.rows).min(grid.rows as usize) * cols;
+            let band = &tile_data_list[start..end];
+            let limits = &bands.limits;
+            let tiles = match decode_tiles_parallel(band, tile_config, max_threads, stop, limits) {
+                Err(e) if bands.narrow_after(&e) => continue,
+                tiles => tiles?,
+            };
+            for (k, tile) in tiles.into_iter().enumerate() {
+                put(start + k, tile)?;
+            }
+            first = end / cols;
         }
     }
 
@@ -1993,7 +2081,7 @@ pub(crate) fn try_decode_grid_streaming(
                 tile_width,
                 tile_height,
                 stop,
-                &tile_limits,
+                &bands.limits,
             )?;
             put(index, tile)?;
         }

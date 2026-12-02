@@ -789,9 +789,10 @@ fn grid_tiles_are_held_to_limits_at_their_coded_size() {
     assert_refused("four 4096x4096 tiles", &file, &limited(128 * MIB), 256, 64);
 }
 
-/// `decode_grid` holds the output and one row of tiles, not every tile.
+/// `decode_grid` holds the output and a band of tiles, as many as the pool
+/// has threads for, not every tile.
 #[test]
-fn a_grid_is_decoded_a_row_at_a_time() {
+fn a_grid_is_decoded_a_band_at_a_time() {
     let _s = serial();
     let t = Tile::new();
     let one = single(&t, &t.nals(), t.data.clone(), t.width, t.height);
@@ -800,10 +801,16 @@ fn a_grid_is_decoded_a_row_at_a_time() {
     let rows = 8;
     let extents = [t.data.as_slice()];
     let file = GridSpec::of(&t, &t.nals(), &extents, rows, 1).build(&t);
-    let (frame, peak) = measure(|| decode_yuv(&file, &Limits::default()).unwrap());
+    let limits = Limits::default();
+    let (frame, peak) = measure(|| {
+        request(&file, &limits)
+            .with_max_threads(2)
+            .decode_yuv()
+            .unwrap()
+    });
     let output = frame.y_plane.len() * 2 + frame.cb_plane.len() * 4;
     assert!(
-        peak <= output + 2 * tile_peak,
+        peak <= output + 3 * tile_peak,
         "{rows} rows of one tile: peak {} for a {} output, one tile peaks at {}",
         mib(peak),
         mib(output),
@@ -1714,4 +1721,34 @@ fn the_probe_reports_what_a_clean_aperture_crops_to() {
             "a {name} clean aperture"
         );
     }
+}
+
+/// A grid's tiles decode several rows at once when the limit leaves room,
+/// so every thread gets a tile, but whether it fits never depends on how
+/// many threads there are: under each limit, every path gives the same
+/// answer on one thread as on the whole pool.
+#[test]
+fn threads_never_change_whether_a_grid_fits() {
+    let _s = serial();
+    let t = Tile::new();
+    let one = [t.data.as_slice()];
+    let file = GridSpec::of(&t, &t.nals(), &one, 4, 2).build(&t);
+    let mut unlimited = Limits::default();
+    unlimited.max_memory_bytes = None;
+    let (_, needed) = decode_alone("decode_into", &file, &unlimited);
+    let mut failures = Vec::new();
+    for percent in (10..=300).step_by(10) {
+        let limits = limited(needed * percent / 100);
+        for path in PATHS {
+            let (alone, _) = decode_alone(path, &file, &limits);
+            let (pooled, peak) = decode_by(path, &file, &limits);
+            if alone != pooled || peak > limits.max_memory_bytes.unwrap() as usize + UNCOUNTED {
+                failures.push(format!(
+                    "{path} at {percent}%: {alone} alone, {pooled} on the pool, peak {}",
+                    mib(peak)
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
