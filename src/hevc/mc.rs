@@ -3,8 +3,6 @@
 //! Quarter-pel luma interpolation (8-tap Wiener) and eighth-pel chroma
 //! interpolation (4-tap). Supports uni-prediction and bi-prediction blending.
 
-#![allow(dead_code)] // Phase 5: used when inter decode pipeline is wired up
-
 use alloc::vec::Vec;
 
 use super::inter::MotionVector;
@@ -388,21 +386,6 @@ pub fn blend_bi(
                 let val = ((pred_l0[src_idx] as i32 + pred_l1[src_idx] as i32 + offset) >> shift)
                     .clamp(0, max_val);
                 plane[dst_idx] = val as u16;
-            }
-        }
-    }
-}
-
-/// Add residual to prediction samples in-place
-pub fn add_residual_inter(plane: &mut [u16], plane_stride: usize, residual: &[i16], blk: &McBlock) {
-    let max_val = (1i32 << blk.bit_depth) - 1;
-    for j in 0..blk.h {
-        for i in 0..blk.w {
-            let res_idx = (j * blk.w + i) as usize;
-            let dst_idx = (blk.yp + j) as usize * plane_stride + (blk.xp + i) as usize;
-            if res_idx < residual.len() && dst_idx < plane.len() {
-                let val = plane[dst_idx] as i32 + residual[res_idx] as i32;
-                plane[dst_idx] = val.clamp(0, max_val) as u16;
             }
         }
     }

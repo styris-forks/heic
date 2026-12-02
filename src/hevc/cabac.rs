@@ -23,8 +23,6 @@ pub(crate) enum CabacError {
     EgkPrefixTooLong,
     /// Renormalisation could not restore `range >= 256` (corrupt state).
     RenormalizationDiverged,
-    /// Exp-Golomb value exceeded `u32`.
-    ExpGolombOverflow,
 }
 
 impl From<CabacError> for HevcError {
@@ -35,7 +33,6 @@ impl From<CabacError> for HevcError {
             CabacError::RenormalizationDiverged => {
                 HevcError::CabacError("renormalization diverged")
             }
-            CabacError::ExpGolombOverflow => HevcError::CabacError("exp-golomb overflow"),
         }
     }
 }
@@ -117,12 +114,6 @@ static LPS_TABLE: [[u8; 4]; 64] = [
     [2, 2, 2, 2],
 ];
 
-/// Renormalization table
-#[allow(dead_code)]
-static RENORM_TABLE: [u8; 32] = [
-    6, 5, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-];
-
 /// State transition for MPS
 static STATE_TRANS_MPS: [u8; 64] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
@@ -146,7 +137,6 @@ pub struct ContextModel {
     mps: u8,
 }
 
-#[allow(dead_code)]
 impl ContextModel {
     /// Create a new context model with initial values
     pub fn new(init_value: u8) -> Self {
@@ -168,6 +158,7 @@ impl ContextModel {
     }
 
     /// Get the current context state and MPS
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub fn get_state(&self) -> (u8, u8) {
         (self.state, self.mps)
     }
@@ -227,7 +218,6 @@ pub struct CabacDecoder<'a> {
     overread_bytes: u32,
 }
 
-#[allow(dead_code)]
 impl<'a> CabacDecoder<'a> {
     /// Get current CABAC state (range, offset) for debugging
     /// Note: returns (range, value >> 7) for compatibility with old debugging
@@ -503,25 +493,6 @@ impl<'a> CabacDecoder<'a> {
             }
         }
         Ok(())
-    }
-
-    /// Decode unsigned Exp-Golomb code using bypass bins
-    pub fn decode_eg(&mut self, k: u8) -> Result<u32> {
-        // Count leading zeros
-        let mut n = 0;
-        while self.decode_bypass()? != 0 {
-            n += 1;
-            if n > 31 {
-                return Err(CabacError::ExpGolombOverflow);
-            }
-        }
-
-        let mut value = 0u32;
-        for _ in 0..(n + k) {
-            value = (value << 1) | self.decode_bypass()? as u32;
-        }
-
-        Ok((1 << n) - 1 + value)
     }
 }
 

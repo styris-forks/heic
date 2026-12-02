@@ -505,12 +505,6 @@ impl<'a> BitstreamReader<'a> {
         }
     }
 
-    /// Check if at byte boundary
-    #[allow(dead_code)]
-    pub fn is_byte_aligned(&self) -> bool {
-        self.bit_offset == 0
-    }
-
     /// Skip to next byte boundary
     pub fn byte_align(&mut self) {
         if self.bit_offset != 0 {
@@ -571,34 +565,6 @@ impl<'a> BitstreamReader<'a> {
         let ue = self.read_ue()?;
         let value = ue.div_ceil(2) as i32;
         if ue & 1 == 0 { Ok(-value) } else { Ok(value) }
-    }
-
-    /// Check if more RBSP data is available
-    #[allow(dead_code)]
-    pub fn more_rbsp_data(&self) -> bool {
-        if self.byte_offset >= self.data.len() {
-            return false;
-        }
-
-        // Check for RBSP trailing bits (1 followed by zeros)
-        let remaining_bits = (self.data.len() - self.byte_offset) * 8 - self.bit_offset as usize;
-        if remaining_bits == 0 {
-            return false;
-        }
-
-        // Look for rbsp_stop_one_bit followed by alignment zeros
-        // This is a simplified check
-        remaining_bits > 8
-    }
-
-    /// Remaining bytes
-    #[allow(dead_code)]
-    pub fn remaining(&self) -> usize {
-        if self.byte_offset >= self.data.len() {
-            0
-        } else {
-            self.data.len() - self.byte_offset
-        }
     }
 
     /// Get current byte position (only valid if byte-aligned)

@@ -260,9 +260,6 @@ pub struct SliceContext<'a> {
     debug_ctu: bool,
     /// MV trace flag (dump all inter PU motion vectors)
     pub mv_trace: bool,
-    /// Debug: track chroma prediction calls
-    #[allow(dead_code)]
-    chroma_pred_count: u32,
     /// CT depth map for split_cu_flag context derivation (indexed by min_cb_size grid)
     ct_depth_map: Vec<u8>,
     /// Width of ct_depth_map in min_cb_size units
@@ -639,7 +636,6 @@ impl<'a> SliceContext<'a> {
             cu_transquant_bypass_flag: false,
             debug_ctu: false,
             mv_trace: false,
-            chroma_pred_count: 0,
             ct_depth_map,
             ct_depth_map_stride,
             intra_mode_map,
@@ -2933,7 +2929,6 @@ impl<'a> SliceContext<'a> {
     }
 
     /// Get intra chroma prediction mode at a sample position
-    #[allow(dead_code)]
     fn get_intra_chroma_mode_at(&self, x: u32, y: u32) -> IntraPredMode {
         let min_pu = self.min_pu_size();
         let stride = self.intra_mode_map_stride;

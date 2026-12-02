@@ -5,8 +5,6 @@
 //! - POC derivation (8.3.1)
 //! - Reference picture list construction (8.3.4)
 
-#![allow(dead_code)] // Phase 0-1: types used in subsequent phases
-
 use alloc::vec::Vec;
 
 use super::bitstream::BitstreamReader;
@@ -15,9 +13,6 @@ use crate::error::HevcError;
 
 use super::Result;
 use whereat::at;
-
-/// Maximum number of short-term reference picture sets in SPS
-pub const MAX_SHORT_TERM_RPS_COUNT: usize = 64;
 
 /// A single short-term reference picture set (H.265 7.4.8)
 ///

@@ -169,14 +169,6 @@ impl CoeffBuffer {
         1 << self.log2_size
     }
 
-    /// Get coefficient at position
-    #[allow(dead_code)]
-    #[inline]
-    pub fn get(&self, x: usize, y: usize) -> i16 {
-        let stride = self.size();
-        self.coeffs[y * stride + x]
-    }
-
     /// Set coefficient at position
     #[inline]
     pub fn set(&mut self, x: usize, y: usize, value: i16) {
@@ -750,10 +742,6 @@ fn get_scan_sub_block(log2_size: u8, order: ScanOrder) -> &'static [(u8, u8)] {
     static SCAN_2X2_DIAG: [(u8, u8); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
     // Per libde265 init_scan_h: (0,0),(1,0),(0,1),(1,1) — row by row
     static SCAN_2X2_HORIZ: [(u8, u8); 4] = [(0, 0), (1, 0), (0, 1), (1, 1)];
-    // Per libde265 init_scan_v: (0,0),(0,1),(1,0),(1,1) — column by column
-    // Note: 2x2 diagonal and vertical are identical
-    #[allow(dead_code)]
-    static SCAN_2X2_VERT: [(u8, u8); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
     // Per libde265 init_scan_d(blkSize=4): verified against C++ trace
     static SCAN_4X4_DIAG: [(u8, u8); 16] = [
         (0, 0),

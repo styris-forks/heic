@@ -1,7 +1,5 @@
 //! ISOBMFF box definitions and parsing
 
-#![allow(dead_code)]
-
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -154,18 +152,6 @@ impl<'a> Box<'a> {
     /// Get box type
     pub fn box_type(&self) -> FourCC {
         self.header.box_type
-    }
-
-    /// Get full box version and flags (for full boxes)
-    #[allow(dead_code)]
-    pub fn version_flags(&self) -> Option<(u8, u32)> {
-        if self.content.len() >= 4 {
-            let version = self.content[0];
-            let flags = u32::from_be_bytes([0, self.content[1], self.content[2], self.content[3]]);
-            Some((version, flags))
-        } else {
-            None
-        }
     }
 }
 

@@ -3,8 +3,6 @@
 //! Core types for H.265 inter prediction: motion vectors, prediction unit motion,
 //! merge/AMVP candidate lists, and motion compensation dispatch.
 
-#![allow(dead_code)] // Phase 0: foundation types, used in subsequent phases
-
 /// Maximum number of merge candidates (H.265 spec 8.5.3.2.2)
 pub const MAX_NUM_MERGE_CAND: usize = 5;
 
@@ -23,40 +21,6 @@ pub struct MotionVector {
 impl MotionVector {
     /// Zero motion vector
     pub const ZERO: Self = Self { x: 0, y: 0 };
-}
-
-/// Inter prediction direction
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum InterPredIdc {
-    /// Prediction from reference list L0 only
-    L0 = 1,
-    /// Prediction from reference list L1 only
-    L1 = 2,
-    /// Bi-directional prediction (L0 + L1)
-    Bi = 3,
-}
-
-impl InterPredIdc {
-    /// Create from raw value
-    pub fn from_u8(val: u8) -> Option<Self> {
-        match val {
-            1 => Some(Self::L0),
-            2 => Some(Self::L1),
-            3 => Some(Self::Bi),
-            _ => None,
-        }
-    }
-
-    /// Whether this direction uses L0
-    pub fn uses_l0(self) -> bool {
-        matches!(self, Self::L0 | Self::Bi)
-    }
-
-    /// Whether this direction uses L1
-    pub fn uses_l1(self) -> bool {
-        matches!(self, Self::L1 | Self::Bi)
-    }
 }
 
 /// Decoded motion information for a prediction unit (final result after merge/AMVP)

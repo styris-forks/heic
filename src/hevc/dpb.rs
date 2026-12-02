@@ -4,8 +4,6 @@
 //! Each entry contains the decoded frame, its POC, and per-PU motion information
 //! for temporal motion vector prediction.
 
-#![allow(dead_code)] // Phase 0: types used in subsequent phases
-
 use crate::error::HevcError;
 use alloc::vec::Vec;
 use whereat::at;
@@ -59,30 +57,6 @@ impl DpbEntry {
             ref_poc: [[0i32; MAX_NUM_REF_PICS]; 2],
         })
     }
-
-    /// Get the motion info for a PU at luma position (x, y)
-    pub fn get_mv_info(&self, x: u32, y: u32, min_pu_size: u32) -> PbMotion {
-        let px = x / min_pu_size;
-        let py = y / min_pu_size;
-        let idx = (py * self.mv_stride + px) as usize;
-        if idx < self.mv_info.len() {
-            self.mv_info[idx]
-        } else {
-            PbMotion::UNAVAILABLE
-        }
-    }
-
-    /// Get the prediction mode for a PU at luma position (x, y)
-    pub fn get_pred_mode(&self, x: u32, y: u32, min_pu_size: u32) -> PredMode {
-        let px = x / min_pu_size;
-        let py = y / min_pu_size;
-        let idx = (py * self.mv_stride + px) as usize;
-        if idx < self.pred_mode_map.len() {
-            self.pred_mode_map[idx]
-        } else {
-            PredMode::Intra
-        }
-    }
 }
 
 /// Decoded Picture Buffer
@@ -111,14 +85,6 @@ impl Dpb {
         self.entries.get(index)?.as_ref()
     }
 
-    /// Get all active POC values (for reference list construction)
-    pub fn active_pocs(&self) -> Vec<i32> {
-        self.entries
-            .iter()
-            .filter_map(|e| e.as_ref().filter(|e| e.is_reference).map(|e| e.poc))
-            .collect()
-    }
-
     /// Get active (slot_index, poc) pairs for reference list construction.
     /// The slot index is the DPB entry position, used to look up reference frames.
     pub fn active_slots_and_pocs(&self) -> Vec<(usize, i32)> {
@@ -127,13 +93,6 @@ impl Dpb {
             .enumerate()
             .filter_map(|(i, e)| e.as_ref().filter(|e| e.is_reference).map(|e| (i, e.poc)))
             .collect()
-    }
-
-    /// Find a DPB entry by POC value
-    pub fn find_by_poc(&self, poc: i32) -> Option<usize> {
-        self.entries
-            .iter()
-            .position(|e| e.as_ref().is_some_and(|e| e.poc == poc))
     }
 
     /// Evict all non-reference, already-output entries to free DPB slots.
@@ -197,11 +156,6 @@ impl Dpb {
         }
     }
 
-    /// Number of currently occupied slots
-    pub fn count(&self) -> usize {
-        self.entries.iter().filter(|e| e.is_some()).count()
-    }
-
     /// Maximum number of slots
     pub fn capacity(&self) -> usize {
         self.max_size
@@ -212,12 +166,18 @@ impl Dpb {
 mod tests {
     use super::*;
 
+    fn pocs(dpb: &Dpb) -> Vec<i32> {
+        dpb.active_slots_and_pocs()
+            .into_iter()
+            .map(|(_, poc)| poc)
+            .collect()
+    }
+
     #[test]
     fn test_dpb_new_empty() {
         let dpb = Dpb::new(6);
-        assert_eq!(dpb.count(), 0);
         assert_eq!(dpb.capacity(), 6);
-        assert!(dpb.active_pocs().is_empty());
+        assert!(pocs(&dpb).is_empty());
     }
 
     #[test]
@@ -226,9 +186,8 @@ mod tests {
         let frame = DecodedFrame::with_params(64, 64, 8, 1).unwrap();
         let entry = DpbEntry::new(frame, 42, 4).unwrap();
         let slot = dpb.insert(entry).unwrap();
-        assert_eq!(dpb.count(), 1);
-        assert_eq!(dpb.find_by_poc(42), Some(slot));
-        assert!(dpb.find_by_poc(99).is_none());
+        assert_eq!(dpb.active_slots_and_pocs(), vec![(slot, 42)]);
+        assert_eq!(dpb.get(slot).map(|e| e.poc), Some(42));
     }
 
     #[test]
@@ -238,7 +197,7 @@ mod tests {
             let frame = DecodedFrame::with_params(64, 64, 8, 1).unwrap();
             dpb.insert(DpbEntry::new(frame, poc, 4).unwrap());
         }
-        let mut pocs = dpb.active_pocs();
+        let mut pocs = pocs(&dpb);
         pocs.sort();
         assert_eq!(pocs, vec![0, 1, 2]);
     }
@@ -251,7 +210,7 @@ mod tests {
             dpb.insert(DpbEntry::new(frame, poc, 4).unwrap());
         }
         dpb.mark_unused(&[0, 2]); // POC 1 is no longer referenced
-        let pocs = dpb.active_pocs();
+        let pocs = pocs(&dpb);
         assert!(pocs.contains(&0));
         assert!(!pocs.contains(&1));
         assert!(pocs.contains(&2));

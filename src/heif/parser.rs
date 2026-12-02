@@ -1,7 +1,5 @@
 //! HEIF container parser
 
-#![allow(dead_code)]
-
 use alloc::borrow::Cow;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
