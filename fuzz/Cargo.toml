@@ -90,3 +90,17 @@ path = "fuzz_targets/fuzz_inventory.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_decode_paths"
+path = "fuzz_targets/fuzz_decode_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hevc_video"
+path = "fuzz_targets/fuzz_hevc_video.rs"
+test = false
+doc = false
+bench = false
