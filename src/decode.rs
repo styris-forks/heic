@@ -211,22 +211,67 @@ pub(crate) fn held_bytes(frame: &crate::hevc::DecodedFrame) -> u64 {
 
 /// `frame`'s visible pixels in `layout`, charged before they're made.
 pub(crate) fn to_layout(
-    frame: &crate::hevc::DecodedFrame,
+    frame: &mut crate::hevc::DecodedFrame,
     layout: PixelLayout,
     limits: &Limits,
+    stop: &dyn Stop,
 ) -> Result<Metered<Vec<u8>>> {
     let pixels = u64::from(frame.cropped_width()) * u64::from(frame.cropped_height());
-    let charge = limits
-        .budget
-        .charge(pixels.saturating_mul(layout.bytes_per_pixel() as u64))?;
-    let data = match layout {
-        PixelLayout::Rgb8 => frame.to_rgb(),
-        PixelLayout::Rgba8 => frame.to_rgba(),
-        PixelLayout::Bgr8 => frame.to_bgr(),
-        PixelLayout::Bgra8 => frame.to_bgra(),
-    }
-    .map_err(crate::error::at_core)?;
+    let bytes = pixels.saturating_mul(layout.bytes_per_pixel() as u64);
+    let charge = limits.budget.charge(bytes)?;
+    let len = usize::try_from(bytes)
+        .map_err(|_| at!(HeicError::LimitExceeded("output size overflows usize")))?;
+    let mut data = crate::alloc_hevc_zeroed::<u8>(len).map_err(|e| at!(HeicError::from(e)))?;
+    write_layout_checked(frame, layout, &mut data, limits, stop)?;
     Ok(Metered::new(data, charge))
+}
+
+/// [`write_layout`] 64 rows at a time, checking `stop` before each band, so
+/// converting a large frame can be cancelled partway. Each band narrows the
+/// frame's crop to its rows, and gets a copy of its rows of the alpha plane,
+/// which the conversion indexes from the top of the crop. The frame is left
+/// as it was, whatever happens.
+pub(crate) fn write_layout_checked(
+    frame: &mut crate::hevc::DecodedFrame,
+    layout: PixelLayout,
+    output: &mut [u8],
+    limits: &Limits,
+    stop: &dyn Stop,
+) -> Result<()> {
+    const BAND: u32 = 64;
+    let (top, bottom) = (frame.crop_top, frame.crop_bottom);
+    let rows = frame.cropped_height();
+    let width = frame.cropped_width() as usize;
+    let row_bytes = width * layout.bytes_per_pixel();
+    let alpha = frame.alpha_plane.take();
+    let mut bands = || -> Result<()> {
+        let mut row = 0;
+        // The charge for the band's copy of the alpha rows, kept with it.
+        let mut copied = None;
+        while row < rows {
+            check_stop(stop)?;
+            let band = BAND.min(rows - row);
+            frame.crop_top = top + row;
+            frame.crop_bottom = bottom + (rows - row - band);
+            if let Some(alpha) = &alpha {
+                frame.alpha_plane = None;
+                copied.take();
+                let start = (row as usize * width).min(alpha.len());
+                let end = ((row + band) as usize * width).min(alpha.len());
+                copied = Some(limits.budget.charge((end - start) as u64 * 2)?);
+                frame.alpha_plane = Some(alpha[start..end].to_vec());
+            }
+            let out = &mut output[row as usize * row_bytes..(row + band) as usize * row_bytes];
+            write_layout(frame, layout, out);
+            row += band;
+        }
+        Ok(())
+    };
+    let result = bands();
+    frame.crop_top = top;
+    frame.crop_bottom = bottom;
+    frame.alpha_plane = alpha;
+    result
 }
 
 /// Writes `frame`'s visible pixels in `layout` into `output`, exactly as
@@ -2620,7 +2665,7 @@ pub(crate) fn decode_thumbnail(
 
     let limits = DEFAULT_LIMITS.metered();
     let counter = DerivedCounter::new(0);
-    let frame = decode_item(
+    let mut frame = decode_item(
         &container,
         &thumb_item,
         DecodeBudget::root(&counter, backends),
@@ -2631,7 +2676,7 @@ pub(crate) fn decode_thumbnail(
     check_output(&limits, &frame, layout.bytes_per_pixel() as u64)?;
 
     Ok(Some(DecodeOutput {
-        data: to_layout(&frame, layout, &limits)?.into_inner(),
+        data: to_layout(&mut frame, layout, &limits, &Unstoppable)?.into_inner(),
         width: frame.cropped_width(),
         height: frame.cropped_height(),
         layout,
@@ -2777,7 +2822,7 @@ pub(crate) fn decode_auxiliary_item(
 
     let limits = DEFAULT_LIMITS.metered();
     let counter = DerivedCounter::new(0);
-    let frame = decode_item(
+    let mut frame = decode_item(
         &container,
         &item,
         DecodeBudget::root(&counter, backends),
@@ -2788,7 +2833,7 @@ pub(crate) fn decode_auxiliary_item(
     check_output(&limits, &frame, layout.bytes_per_pixel() as u64)?;
 
     Ok(DecodeOutput {
-        data: to_layout(&frame, layout, &limits)?.into_inner(),
+        data: to_layout(&mut frame, layout, &limits, &Unstoppable)?.into_inner(),
         width: frame.cropped_width(),
         height: frame.cropped_height(),
         layout,

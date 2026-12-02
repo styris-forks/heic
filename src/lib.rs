@@ -1485,10 +1485,10 @@ impl<'a> DecodeRequest<'a> {
             };
             return Ok(budget::Metered::new(output, charge));
         }
-        let frame = self.frame(limits)?;
+        let mut frame = self.frame(limits)?;
         self.check_output(limits, &frame)?;
-        error::check_stop(self.stop.unwrap_or(&Unstoppable))?;
-        let (data, charge) = decode::to_layout(&frame, self.layout, limits)?.into_parts();
+        let stop = self.stop.unwrap_or(&Unstoppable);
+        let (data, charge) = decode::to_layout(&mut frame, self.layout, limits, stop)?.into_parts();
         let output = DecodeOutput {
             data,
             width: frame.cropped_width(),
@@ -1549,7 +1549,7 @@ impl<'a> DecodeRequest<'a> {
         }
 
         // Fallback: full-frame decode then color convert
-        let frame = self.frame(&limits)?;
+        let mut frame = self.frame(&limits)?;
 
         let width = frame.cropped_width();
         let height = frame.cropped_height();
@@ -1569,8 +1569,8 @@ impl<'a> DecodeRequest<'a> {
             }));
         }
 
-        error::check_stop(self.stop.unwrap_or(&Unstoppable))?;
-        decode::write_layout(&frame, self.layout, output);
+        let stop = self.stop.unwrap_or(&Unstoppable);
+        decode::write_layout_checked(&mut frame, self.layout, output, &limits, stop)?;
         Ok((width, height))
     }
 
@@ -1609,7 +1609,7 @@ impl<'a> DecodeRequest<'a> {
         }
 
         // Fallback: full-frame decode, written into the sink as one strip
-        let frame = self.frame(&limits)?;
+        let mut frame = self.frame(&limits)?;
 
         let width = frame.cropped_width();
         let height = frame.cropped_height();
@@ -1618,7 +1618,7 @@ impl<'a> DecodeRequest<'a> {
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(self.layout.bytes_per_pixel()))
             .ok_or_else(|| at!(HeicError::LimitExceeded("output size overflows usize")))?;
-        error::check_stop(self.stop.unwrap_or(&Unstoppable))?;
+        let stop = self.stop.unwrap_or(&Unstoppable);
         let buf = sink.try_demand(0, height, min_bytes)?;
         if buf.len() < min_bytes {
             return Err(at!(HeicError::BufferTooSmall {
@@ -1626,7 +1626,7 @@ impl<'a> DecodeRequest<'a> {
                 actual: buf.len(),
             }));
         }
-        decode::write_layout(&frame, self.layout, buf);
+        decode::write_layout_checked(&mut frame, self.layout, buf, &limits, stop)?;
 
         Ok((width, height))
     }
