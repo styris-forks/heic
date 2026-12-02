@@ -1526,3 +1526,78 @@ fn orientation_turns_a_plane_at_a_time() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A `clap` keeping `w`×`h`, `dx` and `dy` off centre.
+fn clap(w: u32, h: u32, dx: i32, dy: i32) -> Vec<u8> {
+    let mut p = Vec::new();
+    for n in [w, 1, h, 1] {
+        p.extend_from_slice(&n.to_be_bytes());
+    }
+    for n in [dx, 1, dy, 1] {
+        p.extend_from_slice(&n.to_be_bytes());
+    }
+    bx(b"clap", &p)
+}
+
+/// A rotated, mirrored or cropped grid streams into `decode_into`'s buffer a
+/// row of tiles at a time, as an upright one does, rather than being put
+/// together whole and turned, and comes out exactly as `decode` makes it.
+#[test]
+fn transformed_grids_stream_into_the_callers_buffer() {
+    let _s = serial();
+    let t = Tile::new();
+    let mut unlimited = Limits::default();
+    unlimited.max_memory_bytes = None;
+    let (rows, cols) = (3, 3);
+    let (w, h) = (t.width * cols, t.height * rows);
+    let (_, upright) = decode_by(
+        "decode_into",
+        &grid_of(&t, rows, cols, vec![], false),
+        &unlimited,
+    );
+    let tile_pixels = t.width as usize * t.height as usize * 4;
+    let cases = [
+        ("90°", vec![irot(3)]),
+        ("180°", vec![irot(2)]),
+        ("270°", vec![irot(1)]),
+        ("mirrored", vec![bx(b"imir", &[0])]),
+        ("mirrored across", vec![bx(b"imir", &[1])]),
+        ("cropped", vec![clap(w - 100, h - 60, 11, -7)]),
+        (
+            "cropped, turned and mirrored",
+            vec![clap(w - 100, h - 60, 11, -7), irot(1), bx(b"imir", &[1])],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, props) in cases {
+        let file = grid_of(&t, rows, cols, props, false);
+        let (out, peak) = decode_by("decode_into", &file, &unlimited);
+        if out != "Ok" || peak > upright + tile_pixels + UNCOUNTED {
+            failures.push(format!(
+                "{name}: {out}, peak {}, upright {}",
+                mib(peak),
+                mib(upright)
+            ));
+        }
+        for layout in [
+            PixelLayout::Rgb8,
+            PixelLayout::Rgba8,
+            PixelLayout::Bgr8,
+            PixelLayout::Bgra8,
+        ] {
+            let request = || {
+                CONFIG
+                    .decode_request(&file)
+                    .with_output_layout(layout)
+                    .with_limits(&unlimited)
+            };
+            let whole = request().decode().unwrap();
+            let mut into = vec![0u8; whole.data.len()];
+            let size = request().decode_into(&mut into).unwrap();
+            if size != (whole.width, whole.height) || into != whole.data {
+                failures.push(format!("{name} in {layout:?} differs from decode"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

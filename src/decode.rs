@@ -581,24 +581,13 @@ fn decode_item(
     // orientation and the caller reports the orientation on `ImageInfo`.
     let apply_orientation = budget.apply_orientation || budget.depth > 0;
     for transform in &item.transforms {
-        let turn = match transform {
-            Transform::CleanAperture(clap) => {
-                apply_clean_aperture(&mut frame, clap);
-                continue;
-            }
-            // Orientation skipped (apply_orientation == false at the primary item).
-            _ if !apply_orientation => continue,
-            Transform::Mirror(mirror) => match mirror.axis {
-                0 => Turn::MirrorV,
-                1 => Turn::MirrorH,
-                _ => continue,
-            },
-            Transform::Rotation(rotation) => match rotation.angle {
-                90 => Turn::Cw90,
-                180 => Turn::Half,
-                270 => Turn::Cw270,
-                _ => continue,
-            },
+        if let Transform::CleanAperture(clap) = transform {
+            apply_clean_aperture(&mut frame, clap);
+            continue;
+        }
+        // Orientation skipped (apply_orientation == false at the primary item).
+        let Some(turn) = turn_for(transform).filter(|_| apply_orientation) else {
+            continue;
         };
         // The frame turns a plane at a time, so one new plane is held on top
         // of it at once.
@@ -609,6 +598,24 @@ fn decode_item(
     }
 
     Ok(frame)
+}
+
+/// The rotation or mirror `transform` makes, if it's one heic applies.
+fn turn_for(transform: &Transform) -> Option<Turn> {
+    match transform {
+        Transform::Mirror(mirror) => match mirror.axis {
+            0 => Some(Turn::MirrorV),
+            1 => Some(Turn::MirrorH),
+            _ => None,
+        },
+        Transform::Rotation(rotation) => match rotation.angle {
+            90 => Some(Turn::Cw90),
+            180 => Some(Turn::Half),
+            270 => Some(Turn::Cw270),
+            _ => None,
+        },
+        Transform::CleanAperture(_) => None,
+    }
 }
 
 /// Decode an identity-derived image by following dimg references.
@@ -1587,12 +1594,143 @@ fn blit_tile_to_grid(
     }
 }
 
+/// Where a grid's samples land in its output once the grid's own transforms
+/// are applied, worked out without turning anything: output
+/// `x = x[0] * gx + x[1] * gy + x[2]`, and likewise `y`, for grid sample
+/// `(gx, gy)`. Samples landing outside `width`×`height` are cropped away.
+struct Placement {
+    x: [i64; 3],
+    y: [i64; 3],
+    width: u32,
+    height: u32,
+    /// Whether the grid is rotated or mirrored, rather than only cropped.
+    turned: bool,
+}
+
+impl Placement {
+    /// Where `item`'s transforms take the samples of a `width`×`height` grid,
+    /// as [`decode_item`] applies them.
+    fn of(item: &heif::Item, width: u32, height: u32, apply_orientation: bool) -> Result<Self> {
+        // A frame with no planes, to follow its size and crop through.
+        let mut shape =
+            crate::hevc::DecodedFrame::with_params(1, 1, 8, 0).map_err(crate::error::at_core)?;
+        (shape.width, shape.height) = (width, height);
+        let (mut x, mut y) = ([1, 0, 0], [0, 1, 0]);
+        let mut turned = false;
+        for transform in &item.transforms {
+            if let Transform::CleanAperture(clap) = transform {
+                apply_clean_aperture(&mut shape, clap);
+                continue;
+            }
+            let Some(turn) = turn_for(transform).filter(|_| apply_orientation) else {
+                continue;
+            };
+            let (w, h) = (i64::from(shape.width), i64::from(shape.height));
+            let flip = |size: i64, v: [i64; 3]| [-v[0], -v[1], size - 1 - v[2]];
+            (x, y) = match turn {
+                Turn::Cw90 => (flip(h, y), x),
+                Turn::Half => (flip(w, x), flip(h, y)),
+                Turn::Cw270 => (y, flip(w, x)),
+                Turn::MirrorH => (flip(w, x), y),
+                Turn::MirrorV => (x, flip(h, y)),
+            };
+            turn.reorient(&mut shape);
+            turned = true;
+        }
+        x[2] -= i64::from(shape.crop_left);
+        y[2] -= i64::from(shape.crop_top);
+        Ok(Self {
+            x,
+            y,
+            width: shape.cropped_width(),
+            height: shape.cropped_height(),
+            turned,
+        })
+    }
+
+    /// Whether every sample of a `width`×`height` grid stays where it is.
+    fn is_upright(&self, width: u32, height: u32) -> bool {
+        self.x == [1, 0, 0] && self.y == [0, 1, 0] && (self.width, self.height) == (width, height)
+    }
+
+    /// Whether converting each of `grid`'s tiles on its own gives exactly
+    /// the pixels converting the whole grid would, once placed. Subsampled
+    /// chroma lines up only when the tiles start on even samples, and a
+    /// turn keeps it lined up only when the grid's sides are even too.
+    fn converts_exactly(&self, grid: &Grid<'_>, chroma_format: u8) -> bool {
+        let even = |n: u32| n.is_multiple_of(2);
+        match chroma_format {
+            0 | 3 => true,
+            1 => {
+                even(grid.tile_width)
+                    && even(grid.tile_height)
+                    && (!self.turned || (even(grid.width) && even(grid.height)))
+            }
+            _ => false,
+        }
+    }
+
+    /// Where grid sample `(gx, gy)` lands in the output, unless it's
+    /// cropped away.
+    fn place(&self, gx: u32, gy: u32) -> Option<(u32, u32)> {
+        let at = |c: [i64; 3]| c[0] * i64::from(gx) + c[1] * i64::from(gy) + c[2];
+        let (x, y) = (
+            u32::try_from(at(self.x)).ok()?,
+            u32::try_from(at(self.y)).ok()?,
+        );
+        (x < self.width && y < self.height).then_some((x, y))
+    }
+}
+
+/// Converts the visible `copy_w`×`copy_h` of `tile`, which starts at
+/// `(dst_x, dst_y)` in its grid, exactly as the whole grid would be
+/// converted, and puts each pixel where `placement` takes it in `output`.
+fn place_tile(
+    tile: &mut crate::hevc::DecodedFrame,
+    (dst_x, dst_y): (u32, u32),
+    (copy_w, copy_h): (u32, u32),
+    layout: PixelLayout,
+    placement: &Placement,
+    output: &mut [u8],
+    limits: &Limits,
+) -> Result<()> {
+    tile.crop_right = tile
+        .width
+        .saturating_sub(tile.crop_left)
+        .saturating_sub(copy_w);
+    tile.crop_bottom = tile
+        .height
+        .saturating_sub(tile.crop_top)
+        .saturating_sub(copy_h);
+    let bpp = layout.bytes_per_pixel();
+    let len = copy_w as usize * copy_h as usize * bpp;
+    let _charge = limits.budget.charge(len as u64)?;
+    let mut pixels: Vec<u8> = crate::try_with_capacity(len)?;
+    pixels.resize(len, 0);
+    write_layout(tile, layout, &mut pixels);
+    let width = placement.width as usize;
+    for ty in 0..copy_h {
+        for tx in 0..copy_w {
+            let Some((x, y)) = placement.place(dst_x + tx, dst_y + ty) else {
+                continue;
+            };
+            let from = (ty as usize * copy_w as usize + tx as usize) * bpp;
+            let to = (y as usize * width + x as usize) * bpp;
+            output[to..to + bpp].copy_from_slice(&pixels[from..from + bpp]);
+        }
+    }
+    Ok(())
+}
+
 /// Try to decode a grid image directly into an RGB output buffer,
-/// bypassing intermediate full-frame YCbCr assembly.
+/// bypassing intermediate full-frame YCbCr assembly. A grid that's rotated,
+/// mirrored or cropped has each tile converted on its own and its pixels
+/// put where the grid's transforms take them.
 ///
-/// Returns `Ok(None)` if the image is not eligible for streaming
-/// (not a grid, has transforms, has alpha). Returns `Ok(Some((w, h)))`
-/// on success with the streaming path.
+/// Returns `Ok(None)` if the image is not eligible for streaming (not a
+/// grid, has alpha, or is transformed with chroma whose tiles can't be
+/// converted on their own exactly). Returns `Ok(Some((w, h)))` on success
+/// with the streaming path.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_decode_grid_streaming(
     data: &[u8],
@@ -1602,6 +1740,7 @@ pub(crate) fn try_decode_grid_streaming(
     output: &mut [u8],
     max_threads: Option<usize>,
     backends: &[crate::Backend],
+    apply_orientation: bool,
 ) -> Result<Option<(u32, u32)>> {
     // `backends` is only consumed by the sequential fallback path that is
     // cfg-gated to `not(feature = "parallel")`. Silence unused-var warning
@@ -1615,15 +1754,10 @@ pub(crate) fn try_decode_grid_streaming(
         .primary_item()
         .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
 
-    // Eligibility: must be a grid with no transforms and no alpha
+    // Eligibility: must be a grid with no alpha
     if primary_item.item_type != ItemType::Grid {
         return Ok(None);
     }
-    if !primary_item.transforms.is_empty() {
-        return Ok(None);
-    }
-
-    // Check for alpha auxiliary image
     let has_alpha = container
         .auxiliary_of(primary_item.id, &heif::ALPHA_URNS)
         .is_some();
@@ -1632,14 +1766,24 @@ pub(crate) fn try_decode_grid_streaming(
     }
 
     let grid = Grid::parse(&container, &primary_item, limits)?;
-    let cols = grid.cols;
-    let (output_width, output_height) = (grid.width, grid.height);
+    let cols = grid.cols as usize;
     let (tile_width, tile_height) = (grid.tile_width, grid.tile_height);
+
+    // Streaming grid path only supports HEVC tiles
+    let tile_config = match grid.first_tile.hevc_config {
+        Some(config) => config,
+        None => return Ok(None),
+    };
+    let placement = Placement::of(&primary_item, grid.width, grid.height, apply_orientation)?;
+    let placed = !placement.is_upright(grid.width, grid.height);
+    if placed && !placement.converts_exactly(&grid, tile_config.chroma_format) {
+        return Ok(None);
+    }
 
     // Check output buffer size
     let bpp = layout.bytes_per_pixel();
-    let required = (output_width as usize)
-        .checked_mul(output_height as usize)
+    let required = (placement.width as usize)
+        .checked_mul(placement.height as usize)
         .and_then(|n| n.checked_mul(bpp))
         .ok_or_else(|| {
             at!(HeicError::LimitExceeded(
@@ -1653,13 +1797,14 @@ pub(crate) fn try_decode_grid_streaming(
         }));
     }
 
-    // Streaming grid path only supports HEVC tiles
-    let tile_config = match grid.first_tile.hevc_config {
-        Some(config) => config,
-        None => return Ok(None),
+    // The output is the caller's, so only the tile data is held alongside,
+    // and the pixels of a tile being placed.
+    let placing = if placed {
+        u64::from(tile_width) * u64::from(tile_height) * bpp as u64
+    } else {
+        0
     };
-    // The output is the caller's, so only the tile data is held alongside.
-    let tile_limits = grid.tile_limits(limits, 0)?;
+    let tile_limits = grid.tile_limits(limits, placing)?;
 
     // Determine color conversion overrides from grid item's colr nclx
     let color_override = match container.item_nclx(primary_item.id) {
@@ -1670,62 +1815,72 @@ pub(crate) fn try_decode_grid_streaming(
         }) => Some((*full_range, *matrix_coefficients as u8)),
         _ => None,
     };
+    // A placed grid is converted with the colour and depth `decode_grid`
+    // gives the whole grid: the first tile's, unless the grid has its own.
+    let mut grid_color = color_override;
+    let grid_bit_depth = tile_config.bit_depth_luma_minus8 + 8;
 
     // Collect tile data
     check_stop(stop)?;
     let tile_data_list = grid.tile_data(&container, limits)?;
 
-    // Stream tiles: decode, color-convert directly to output, drop
-    #[cfg(feature = "parallel")]
-    {
-        let cols_usize = cols as usize;
-        for row in 0..grid.rows {
-            let row_start = row as usize * cols_usize;
-            let row_end = row_start + cols_usize;
-            let row_tiles = decode_tiles_parallel(
-                &tile_data_list[row_start..row_end],
-                tile_config,
-                max_threads,
-                stop,
-                &tile_limits,
-            )?;
+    // Each tile is color-converted straight into the output, then dropped.
+    let mut put = |index: usize, mut tile: Frame| -> Result<()> {
+        let (col, row) = ((index % cols) as u32, (index / cols) as u32);
+        if placed {
+            let (full_range, matrix_coeffs) =
+                *grid_color.get_or_insert((tile.full_range, tile.matrix_coeffs));
+            tile.full_range = full_range;
+            tile.matrix_coeffs = matrix_coeffs;
+            tile.bit_depth = grid_bit_depth;
+        } else if let Some((full_range, matrix_coeffs)) = color_override {
+            tile.full_range = full_range;
+            tile.matrix_coeffs = matrix_coeffs;
+        }
+        let (Some((dst_x, copy_w)), Some((dst_y, copy_h))) = (
+            tile_span(col, tile_width, tile.cropped_width(), grid.width),
+            tile_span(row, tile_height, tile.cropped_height(), grid.height),
+        ) else {
+            return Ok(());
+        };
+        if placed {
+            return place_tile(
+                &mut tile,
+                (dst_x, dst_y),
+                (copy_w, copy_h),
+                layout,
+                &placement,
+                output,
+                limits,
+            );
+        }
+        convert_tile_to_output(
+            &tile, output, layout, dst_x, dst_y, copy_w, copy_h, grid.width,
+        );
+        Ok(())
+    };
 
-            for (col, mut tile_frame) in row_tiles.into_iter().enumerate() {
-                if let Some((fr, mc)) = color_override {
-                    tile_frame.full_range = fr;
-                    tile_frame.matrix_coeffs = mc;
-                }
-                let (Some((dst_x, copy_w)), Some((dst_y, copy_h))) = (
-                    tile_span(
-                        col as u32,
-                        tile_width,
-                        tile_frame.cropped_width(),
-                        output_width,
-                    ),
-                    tile_span(row, tile_height, tile_frame.cropped_height(), output_height),
-                ) else {
-                    continue;
-                };
-                convert_tile_to_output(
-                    &tile_frame,
-                    output,
-                    layout,
-                    dst_x,
-                    dst_y,
-                    copy_w,
-                    copy_h,
-                    output_width,
-                );
-            }
+    #[cfg(feature = "parallel")]
+    for row in 0..grid.rows as usize {
+        let start = row * cols;
+        let tiles = decode_tiles_parallel(
+            &tile_data_list[start..start + cols],
+            tile_config,
+            max_threads,
+            stop,
+            &tile_limits,
+        )?;
+        for (col, tile) in tiles.into_iter().enumerate() {
+            put(start + col, tile)?;
         }
     }
 
     #[cfg(not(feature = "parallel"))]
     {
         let _ = max_threads; // unused without parallel feature
-        for (tile_idx, tile_data) in tile_data_list.iter().enumerate() {
+        for (index, tile_data) in tile_data_list.iter().enumerate() {
             check_stop(stop)?;
-            let mut tile_frame = crate::backend::decode_one_tile(
+            let tile = crate::backend::decode_one_tile(
                 backends,
                 tile_config,
                 tile_data,
@@ -1734,42 +1889,11 @@ pub(crate) fn try_decode_grid_streaming(
                 stop,
                 &tile_limits,
             )?;
-            if let Some((fr, mc)) = color_override {
-                tile_frame.full_range = fr;
-                tile_frame.matrix_coeffs = mc;
-            }
-            let tile_col = tile_idx as u32 % cols;
-            let tile_row = tile_idx as u32 / cols;
-            let (Some((dst_x, copy_w)), Some((dst_y, copy_h))) = (
-                tile_span(
-                    tile_col,
-                    tile_width,
-                    tile_frame.cropped_width(),
-                    output_width,
-                ),
-                tile_span(
-                    tile_row,
-                    tile_height,
-                    tile_frame.cropped_height(),
-                    output_height,
-                ),
-            ) else {
-                continue;
-            };
-            convert_tile_to_output(
-                &tile_frame,
-                output,
-                layout,
-                dst_x,
-                dst_y,
-                copy_w,
-                copy_h,
-                output_width,
-            );
+            put(index, tile)?;
         }
     }
 
-    Ok(Some((output_width, output_height)))
+    Ok(Some((placement.width, placement.height)))
 }
 
 /// Try to decode a grid image with row-level streaming to a sink.

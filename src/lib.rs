@@ -1497,9 +1497,10 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// Returns `(width, height)` on success.
     ///
-    /// For grid-based images (most iPhone photos) without transforms or alpha,
-    /// this uses a streaming path that color-converts each tile directly into
-    /// the output buffer, avoiding the intermediate full-frame YCbCr allocation.
+    /// For grid-based images (most iPhone photos) without alpha, rotated,
+    /// mirrored and cropped ones included, this uses a streaming path that
+    /// color-converts each tile directly into the output buffer, avoiding the
+    /// intermediate full-frame YCbCr allocation.
     ///
     /// # Errors
     ///
@@ -1517,6 +1518,7 @@ impl<'a> DecodeRequest<'a> {
             output,
             self.max_threads,
             self._config.backends(),
+            self.apply_orientation,
         )? {
             return Ok(result);
         }

@@ -77,8 +77,13 @@ impl Turn {
             frame.cb_plane = Vec::new();
             frame.cr_plane = Vec::new();
         }
+        self.reorient(frame);
+        Ok(())
+    }
 
-        (frame.width, frame.height) = self.size(w, h);
+    /// Turns `frame`'s size and crop, leaving its planes alone.
+    pub(crate) fn reorient(self, frame: &mut DecodedFrame) {
+        (frame.width, frame.height) = self.size(frame.width, frame.height);
         let (l, r, t, b) = (
             frame.crop_left,
             frame.crop_right,
@@ -97,7 +102,6 @@ impl Turn {
             Self::MirrorH => (r, l, t, b),
             Self::MirrorV => (l, r, b, t),
         };
-        Ok(())
     }
 }
 
