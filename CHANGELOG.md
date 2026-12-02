@@ -30,6 +30,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 - The container's item, property, association and reference caps apply to its totals rather than to each box, and the NAL units every `hvcC` lists are capped at 65,536 in all. Repeating a box multiplied what parsing allocated, before any limit applied: 30 `iloc` boxes took 215 MiB from an 11 MiB file, 30 `ipma` boxes 79 MiB from 5.6 MiB, and ten `hvcC` of empty NAL units 15 MiB from 1.3 MiB. Each is now refused under 16 MiB. Test: `repeated_boxes_share_one_cap`.
 
+- `DecodedFrame::to_rgb` with the identity matrix reads each pixel's own chroma sample, as the other conversions do, instead of indexing the chroma planes as if they were full size. A 4:2:0 or monochrome image with an `nclx` `colr` giving matrix 0 panicked in `decode()`. 4:4:4 output is unchanged. Test: `identity_matrix_reads_subsampled_chroma` in `heic-core`.
+
 - ICC is now the color authority when a `prof` box and `nclx` are both present, matching zenavif and every color-managed reader measured. `nclx` stays available for the matrix and range.
 
 ### Changed

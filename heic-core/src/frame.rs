@@ -456,15 +456,13 @@ impl DecodedFrame {
         if self.matrix_coeffs == 0 {
             // Identity / GBR (H.273 matrix_coefficients == 0): the three planes
             // are G (Y), B (Cb), R (Cr) directly — no matrix. Output R=Cr, G=Y,
-            // B=Cb with the bit-depth shift. Implies 4:4:4 (full-res chroma).
-            let c_stride = self.c_stride();
+            // B=Cb with the bit-depth shift. It's meant for 4:4:4, but a file
+            // can pair it with any subsampling, so chroma is read per pixel.
             for y in y_start..y_end {
                 let y_row = y as usize * w;
-                let c_row = y as usize * c_stride;
                 for x in x_start..x_end {
                     let g = (self.y_plane[y_row + x as usize] >> shift) as i32;
-                    let b = (self.cb_plane[c_row + x as usize] >> shift) as i32;
-                    let r = (self.cr_plane[c_row + x as usize] >> shift) as i32;
+                    let (b, r) = self.get_chroma(x, y, shift);
                     rgb[out_idx] = r.clamp(0, 255) as u8;
                     rgb[out_idx + 1] = g.clamp(0, 255) as u8;
                     rgb[out_idx + 2] = b.clamp(0, 255) as u8;
@@ -1297,6 +1295,35 @@ mod tests {
 
         let total_rgba = frame.total_cropped_bytes(4);
         assert_eq!(total_rgba, 65536usize * 65536 * 4); // 17_179_869_184
+    }
+
+    /// With the identity matrix, `to_rgb` reads each pixel's own chroma
+    /// sample whatever the subsampling, as `to_bgr` does, rather than
+    /// indexing the chroma planes as if they were full size and panicking.
+    #[test]
+    fn identity_matrix_reads_subsampled_chroma() {
+        for chroma_format in [0, 1, 2, 3] {
+            let mut frame = DecodedFrame::with_params(16, 16, 8, chroma_format).unwrap();
+            frame.matrix_coeffs = 0;
+            for (i, s) in frame.y_plane.iter_mut().enumerate() {
+                *s = i as u16 % 251;
+            }
+            for (i, s) in frame.cb_plane.iter_mut().enumerate() {
+                *s = i as u16 % 241;
+            }
+            for (i, s) in frame.cr_plane.iter_mut().enumerate() {
+                *s = i as u16 % 239;
+            }
+            let rgb = frame.to_rgb().unwrap();
+            let bgr = frame.to_bgr().unwrap();
+            for (rgb, bgr) in rgb.chunks(3).zip(bgr.chunks(3)) {
+                assert_eq!(
+                    rgb,
+                    [bgr[2], bgr[1], bgr[0]],
+                    "chroma format {chroma_format}"
+                );
+            }
+        }
     }
 
     /// Verify total_cropped_pixels handles large u32 values near u32::MAX.
