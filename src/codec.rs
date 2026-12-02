@@ -1163,13 +1163,16 @@ impl HeicDecoder<'_> {
                 output.extensions_mut().insert(gain_map);
             }
 
-            // Decode and attach the depth map if requested and present.
-            if self.extract_depth
-                && pi.has_depth
-                && let Ok(depth_map) =
-                    crate::decode::decode_depth(data, &limits, &[crate::Backend::Rust])
-            {
-                output.extensions_mut().insert(depth_map);
+            // Decode and attach the depth map if requested and present. A
+            // broken one is left out, but a limit ends the decode.
+            if self.extract_depth && pi.has_depth {
+                match crate::decode::decode_depth(data, &limits, &[crate::Backend::Rust]) {
+                    Ok(depth_map) => {
+                        output.extensions_mut().insert(depth_map);
+                    }
+                    Err(e) if e.error().ends_the_decode() => return Err(e),
+                    Err(_) => {}
+                }
             }
         }
 

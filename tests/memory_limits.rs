@@ -1184,6 +1184,24 @@ fn size_limits_apply_to_the_cropped_picture() {
     }
 }
 
+/// Under any limit, an image with alpha either decodes with its alpha or is
+/// refused, rather than coming back opaque when only the alpha can't fit.
+#[test]
+fn an_alpha_that_cannot_fit_refuses_the_decode() {
+    let _s = serial();
+    let t = Tile::new();
+    let file = with_alpha(&t);
+    let mut opaque = Vec::new();
+    for mib in 2..40 {
+        if let Ok(frame) = decode_yuv(&file, &limited(mib * MIB))
+            && frame.alpha_plane.is_none()
+        {
+            opaque.push(mib);
+        }
+    }
+    assert!(opaque.is_empty(), "came back opaque under {opaque:?} MiB");
+}
+
 /// Five tiles that each declare twice the grid's width leave all but the
 /// first wholly past its right edge, and five declaring 2^30 wide put their
 /// offsets past `u32`. Every path decodes them without panicking.

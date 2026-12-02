@@ -446,18 +446,21 @@ pub(crate) fn decode_to_frame(
                 .copied()
         });
     // The alpha image decodes while the frame and the plane it's copied into
-    // are held. One that can't fit is left out, like one that fails.
-    let alpha_plane_bytes =
-        u64::from(frame.cropped_width()) * u64::from(frame.cropped_height()) * 2;
-    if let Some(alpha_id) = alpha_id
-        && let Ok(alpha_limits) =
-            limits.share(held_bytes(&frame).saturating_add(alpha_plane_bytes), 1)
-        && let Some(alpha_plane) =
-            decode_alpha_plane(&container, alpha_id, &frame, &alpha_limits, stop, backends)
-    {
-        let (alpha_plane, charge) = alpha_plane.into_parts();
-        frame.alpha_plane = Some(alpha_plane);
-        frame.absorb(charge);
+    // are held. A broken one is left out, but a stop, a limit or running out
+    // of memory ends the decode, rather than returning the image opaque.
+    if let Some(alpha_id) = alpha_id {
+        let alpha_plane_bytes =
+            u64::from(frame.cropped_width()) * u64::from(frame.cropped_height()) * 2;
+        let alpha_limits = limits.share(held_bytes(&frame).saturating_add(alpha_plane_bytes), 1)?;
+        match decode_alpha_plane(&container, alpha_id, &frame, &alpha_limits, stop, backends) {
+            Ok(Some(alpha_plane)) => {
+                let (alpha_plane, charge) = alpha_plane.into_parts();
+                frame.alpha_plane = Some(alpha_plane);
+                frame.absorb(charge);
+            }
+            Err(e) if e.error().ends_the_decode() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
     }
 
     Ok(frame)
@@ -955,20 +958,18 @@ fn decode_iovl(
 
 /// AV1 arm of the alpha-plane codec dispatch in [`decode_alpha_plane`].
 ///
-/// `None` when the item carries no av1C config (it isn't an AV1 item) or the
-/// decode fails — the same graceful give-up as every other `.ok()?` site in
-/// the alpha path.
+/// `None` when the item carries no av1C config (it isn't an AV1 item).
 #[cfg(feature = "av1")]
 fn decode_av1_alpha(
     item: &heif::Item,
     image_data: &[u8],
     limits: &Limits,
     stop: &dyn Stop,
-) -> Option<Frame> {
+) -> Result<Option<Frame>> {
     if item.av1_config.is_some() {
-        decode_av1_item(item, image_data, limits, stop).ok()
+        decode_av1_item(item, image_data, limits, stop).map(Some)
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -982,8 +983,8 @@ fn decode_av1_alpha(
     _image_data: &[u8],
     _limits: &Limits,
     _stop: &dyn Stop,
-) -> Option<Frame> {
-    None
+) -> Result<Option<Frame>> {
+    Ok(None)
 }
 
 /// Decode an AV1-coded image item using rav1d-safe.
@@ -2090,7 +2091,7 @@ pub(crate) fn convert_tile_to_output(
 /// Decode an auxiliary alpha plane and return it sized to match the primary frame.
 ///
 /// Returns the alpha plane as a Vec<u16> with one value per cropped pixel,
-/// or None if decoding fails.
+/// or `None` when the item isn't one heic can decode as alpha.
 fn decode_alpha_plane(
     container: &heif::HeifContainer<'_>,
     alpha_id: u32,
@@ -2098,27 +2099,31 @@ fn decode_alpha_plane(
     limits: &Limits,
     stop: &dyn Stop,
     backends: &[crate::Backend],
-) -> Option<Metered<Vec<u16>>> {
-    let alpha_item = container.get_item(alpha_id)?;
-    let alpha_data = item_data(container, alpha_id, limits).ok()?;
+) -> Result<Option<Metered<Vec<u16>>>> {
+    let Some(alpha_item) = container.get_item(alpha_id) else {
+        return Ok(None);
+    };
+    let alpha_data = item_data(container, alpha_id, limits)?;
 
     // `limits` already leaves out the primary frame and the alpha plane, and
     // the decoder checks the alpha frame against it at its coded size.
     if let Some((w, h)) = alpha_item.dimensions {
-        limits.check_dimensions(w, h).ok()?;
+        limits.check_dimensions(w, h)?;
     }
 
-    check_stop(stop).ok()?;
+    check_stop(stop)?;
 
     // Multi-codec dispatch: try HEVC first, then AV1 (`decode_av1_alpha` is
     // `None` for a non-AV1 item, and always `None` without the `av1` feature).
     let alpha_frame = match alpha_item.hevc_config {
         Some(config) => {
             let (w, h) = alpha_item.dimensions.unwrap_or((0, 0));
-            crate::backend::decode_one_tile(backends, config, &alpha_data, w, h, stop, limits)
-                .ok()?
+            crate::backend::decode_one_tile(backends, config, &alpha_data, w, h, stop, limits)?
         }
-        None => decode_av1_alpha(&alpha_item, &alpha_data, limits, stop)?,
+        None => match decode_av1_alpha(&alpha_item, &alpha_data, limits, stop)? {
+            Some(frame) => frame,
+            None => return Ok(None),
+        },
     };
 
     let primary_w = primary_frame.cropped_width();
@@ -2126,14 +2131,14 @@ fn decode_alpha_plane(
     let alpha_w = alpha_frame.cropped_width();
     let alpha_h = alpha_frame.cropped_height();
 
-    // Use u64 arithmetic to avoid u32 overflow
-    let total_pixels = usize::try_from((primary_w as u64).checked_mul(primary_h as u64)?).ok()?;
+    let total_pixels = u64::from(primary_w) * u64::from(primary_h);
+    let plane_charge = limits.budget.charge(total_pixels * 2)?;
+    let total_pixels = usize::try_from(total_pixels)
+        .map_err(|_| at!(HeicError::LimitExceeded("alpha plane is too large")))?;
     // Full-image alpha plane, sized from the (untrusted) primary dimensions →
-    // default fallible. This fn returns Option, so an alloc failure maps to
-    // `None` (the same graceful give-up as the other `?`/`.ok()?` sites here).
-    let plane_charge = limits.budget.charge(total_pixels as u64 * 2).ok()?;
+    // default fallible.
     let mut alpha_plane: Vec<u16> =
-        crate::alloc_util::vec_with_capacity(limits.alloc_pref, true, total_pixels).ok()?;
+        crate::alloc_util::vec_with_capacity(limits.alloc_pref, true, total_pixels)?;
 
     if alpha_w == primary_w && alpha_h == primary_h {
         // Same dimensions — direct copy of Y plane from cropped region.
@@ -2187,7 +2192,7 @@ fn decode_alpha_plane(
         }
     }
 
-    Some(Metered::new(alpha_plane, plane_charge))
+    Ok(Some(Metered::new(alpha_plane, plane_charge)))
 }
 
 /// Decode the HDR gain map from a HEIC/HEIF file.

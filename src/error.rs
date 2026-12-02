@@ -179,6 +179,23 @@ impl core::error::Error for HeicError {
     }
 }
 
+impl HeicError {
+    /// Whether this ends the whole decode, even when it comes from a part the
+    /// decode could otherwise leave out, like an alpha image: a stop, a limit
+    /// or memory running out, as opposed to that part being broken.
+    pub(crate) fn ends_the_decode(&self) -> bool {
+        match self {
+            Self::Cancelled(_)
+            | Self::LimitExceeded(_)
+            | Self::OutOfMemory
+            | Self::HevcDecode(HevcError::AllocationFailed) => true,
+            #[cfg(feature = "zencodec")]
+            Self::ResourceLimit(_) => true,
+            _ => false,
+        }
+    }
+}
+
 impl From<HevcError> for HeicError {
     fn from(e: HevcError) -> Self {
         match e {
