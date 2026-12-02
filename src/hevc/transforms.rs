@@ -1,11 +1,5 @@
-//! Spatial transforms: rotation and mirror operations on decoded frames.
-//!
-//! Implemented as an extension trait on [`DecodedFrame`] because the type now
-//! lives in the `heic-core` crate and Rust's coherence rules forbid inherent
-//! impls on foreign types. Callers that previously wrote `frame.rotate_90_cw()`
-//! continue to work — `DecodedFrameTransformExt` is imported alongside
-//! `DecodedFrame` in `crate::hevc::mod` so method-syntax resolution picks it
-//! up automatically.
+//! Spatial transforms: the rotations and mirrors `irot` and `imir` apply to
+//! decoded frames.
 
 use alloc::vec::Vec;
 
@@ -15,417 +9,112 @@ use super::Result;
 use crate::error::HevcError;
 use whereat::at;
 
-/// Spatial-transform methods (`mirror_*`, `rotate_*`) on a [`DecodedFrame`].
-///
-/// Implemented for `DecodedFrame` directly; consumers reach the methods via
-/// the usual `frame.rotate_180()?` syntax once the trait is in scope.
-pub trait DecodedFrameTransformExt: Sized {
-    /// Rotate the frame 90° clockwise, returning a new frame.
-    fn rotate_90_cw(&self) -> Result<Self>;
-    /// Rotate the frame 180°.
-    fn rotate_180(&self) -> Result<Self>;
-    /// Rotate the frame 270° clockwise (= 90° counter-clockwise).
-    fn rotate_270_cw(&self) -> Result<Self>;
-    /// Mirror the frame horizontally (left ↔ right).
-    fn mirror_horizontal(&self) -> Result<Self>;
-    /// Mirror the frame vertically (top ↔ bottom).
-    fn mirror_vertical(&self) -> Result<Self>;
+/// One of the ways `irot` and `imir` can turn a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// 90° clockwise. Width and height swap.
+    Cw90,
+    /// 180°.
+    Half,
+    /// 270° clockwise. Width and height swap.
+    Cw270,
+    /// Left and right swap.
+    MirrorH,
+    /// Top and bottom swap.
+    MirrorV,
 }
 
-impl DecodedFrameTransformExt for DecodedFrame {
-    /// Rotate the frame 90° clockwise, returning a new frame.
-    ///
-    /// Output dimensions are swapped: `(width, height)` becomes `(height, width)`.
-    /// Crop offsets are transformed accordingly.
-    fn rotate_90_cw(&self) -> Result<Self> {
-        let ow = self.width;
-        let oh = self.height;
-        let nw = oh;
-        let nh = ow;
+impl Turn {
+    /// The size of a `w`×`h` plane once turned.
+    fn size(self, w: u32, h: u32) -> (u32, u32) {
+        match self {
+            Self::Cw90 | Self::Cw270 => (h, w),
+            _ => (w, h),
+        }
+    }
 
-        // Rotate luma: dst(dx, dy) = src(dy, oh-1-dx)
-        let mut y_plane =
-            try_vec![0u16; (nw * nh) as usize].map_err(|_| at!(HevcError::AllocationFailed))?;
+    /// `plane`, `w`×`h`, turned into a new plane. A sample whose source is
+    /// past the end of `plane` is zero.
+    fn plane(self, plane: &[u16], w: u32, h: u32) -> Result<Vec<u16>> {
+        let (nw, nh) = self.size(w, h);
+        let (w, h, nw, nh) = (w as usize, h as usize, nw as usize, nh as usize);
+        let mut out = try_vec![0u16; nw * nh].map_err(|_| at!(HevcError::AllocationFailed))?;
         for dy in 0..nh {
-            for dx in 0..nw {
-                y_plane[(dy * nw + dx) as usize] = self.y_plane[((oh - 1 - dx) * ow + dy) as usize];
+            let row = &mut out[dy * nw..(dy + 1) * nw];
+            for (dx, sample) in row.iter_mut().enumerate() {
+                let source = match self {
+                    Self::Cw90 => (h - 1 - dx) * w + dy,
+                    Self::Half => (h - 1 - dy) * w + (w - 1 - dx),
+                    Self::Cw270 => dx * w + (w - 1 - dy),
+                    Self::MirrorH => dy * w + (w - 1 - dx),
+                    Self::MirrorV => (h - 1 - dy) * w + dx,
+                };
+                if let Some(&s) = plane.get(source) {
+                    *sample = s;
+                }
             }
         }
-
-        // Rotate alpha plane (same transform as luma)
-        let alpha_plane = self
-            .alpha_plane
-            .as_ref()
-            .map(|alpha| -> Result<Vec<u16>> {
-                let mut rotated = try_vec![0u16; (nw * nh) as usize]
-                    .map_err(|_| at!(HevcError::AllocationFailed))?;
-                for dy in 0..nh {
-                    for dx in 0..nw {
-                        rotated[(dy * nw + dx) as usize] =
-                            alpha[((oh - 1 - dx) * ow + dy) as usize];
-                    }
-                }
-                Ok(rotated)
-            })
-            .transpose()?;
-
-        // Rotate chroma planes
-        let (ocw, och) = self.chroma_dims();
-        let (cb_plane, cr_plane) = if ocw > 0 && och > 0 {
-            let ncw = och;
-            let nch = ocw;
-            let csz = (ncw * nch) as usize;
-            let mut cb = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            let mut cr = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            for dy in 0..nch {
-                for dx in 0..ncw {
-                    let si = (och - 1 - dx) as usize * ocw as usize + dy as usize;
-                    let di = dy as usize * ncw as usize + dx as usize;
-                    if si < self.cb_plane.len() {
-                        cb[di] = self.cb_plane[si];
-                        cr[di] = self.cr_plane[si];
-                    }
-                }
-            }
-            (cb, cr)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        Ok(Self {
-            width: nw,
-            height: nh,
-            y_plane,
-            cb_plane,
-            cr_plane,
-            bit_depth: self.bit_depth,
-            chroma_format: self.chroma_format,
-            crop_left: self.crop_bottom,
-            crop_right: self.crop_top,
-            crop_top: self.crop_left,
-            crop_bottom: self.crop_right,
-            deblock_flags: Vec::new(),
-            deblock_stride: 0,
-            qp_map: Vec::new(),
-            alpha_plane,
-            full_range: self.full_range,
-            matrix_coeffs: self.matrix_coeffs,
-            color_primaries: self.color_primaries,
-            transfer_characteristics: self.transfer_characteristics,
-        })
+        Ok(out)
     }
 
-    /// Rotate the frame 180°, returning a new frame.
-    ///
-    /// Dimensions remain the same. Crop offsets are swapped (left↔right, top↔bottom).
-    fn rotate_180(&self) -> Result<Self> {
-        let w = self.width;
-        let h = self.height;
-
-        // Rotate luma: dst(dx, dy) = src(w-1-dx, h-1-dy)
-        let mut y_plane =
-            try_vec![0u16; (w * h) as usize].map_err(|_| at!(HevcError::AllocationFailed))?;
-        for dy in 0..h {
-            for dx in 0..w {
-                y_plane[(dy * w + dx) as usize] =
-                    self.y_plane[((h - 1 - dy) * w + (w - 1 - dx)) as usize];
-            }
+    /// Turns `frame` a plane at a time, so it's never held twice, and drops
+    /// the per-block maps only the decoder uses.
+    pub(crate) fn apply(self, frame: &mut DecodedFrame) -> Result<()> {
+        let (w, h) = (frame.width, frame.height);
+        let (cw, ch) = frame.chroma_dims();
+        frame.deblock_flags = Vec::new();
+        frame.deblock_stride = 0;
+        frame.qp_map = Vec::new();
+        frame.y_plane = self.plane(&frame.y_plane, w, h)?;
+        if let Some(alpha) = &frame.alpha_plane {
+            let turned = self.plane(alpha, w, h)?;
+            frame.alpha_plane = Some(turned);
+        }
+        if cw > 0 && ch > 0 {
+            frame.cb_plane = self.plane(&frame.cb_plane, cw, ch)?;
+            frame.cr_plane = self.plane(&frame.cr_plane, cw, ch)?;
+        } else {
+            frame.cb_plane = Vec::new();
+            frame.cr_plane = Vec::new();
         }
 
-        // Rotate alpha plane
-        let alpha_plane = self
-            .alpha_plane
-            .as_ref()
-            .map(|alpha| -> Result<Vec<u16>> {
-                let mut rotated = try_vec![0u16; (w * h) as usize]
-                    .map_err(|_| at!(HevcError::AllocationFailed))?;
-                for dy in 0..h {
-                    for dx in 0..w {
-                        rotated[(dy * w + dx) as usize] =
-                            alpha[((h - 1 - dy) * w + (w - 1 - dx)) as usize];
-                    }
-                }
-                Ok(rotated)
-            })
-            .transpose()?;
-
-        // Rotate chroma planes
-        let (cw, ch) = self.chroma_dims();
-        let (cb_plane, cr_plane) = if cw > 0 && ch > 0 {
-            let csz = (cw * ch) as usize;
-            let mut cb = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            let mut cr = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            for dy in 0..ch {
-                for dx in 0..cw {
-                    let si = (ch - 1 - dy) as usize * cw as usize + (cw - 1 - dx) as usize;
-                    let di = dy as usize * cw as usize + dx as usize;
-                    if si < self.cb_plane.len() {
-                        cb[di] = self.cb_plane[si];
-                        cr[di] = self.cr_plane[si];
-                    }
-                }
-            }
-            (cb, cr)
-        } else {
-            (Vec::new(), Vec::new())
+        (frame.width, frame.height) = self.size(w, h);
+        let (l, r, t, b) = (
+            frame.crop_left,
+            frame.crop_right,
+            frame.crop_top,
+            frame.crop_bottom,
+        );
+        (
+            frame.crop_left,
+            frame.crop_right,
+            frame.crop_top,
+            frame.crop_bottom,
+        ) = match self {
+            Self::Cw90 => (b, t, l, r),
+            Self::Half => (r, l, b, t),
+            Self::Cw270 => (t, b, r, l),
+            Self::MirrorH => (r, l, t, b),
+            Self::MirrorV => (l, r, b, t),
         };
-
-        Ok(Self {
-            width: w,
-            height: h,
-            y_plane,
-            cb_plane,
-            cr_plane,
-            bit_depth: self.bit_depth,
-            chroma_format: self.chroma_format,
-            crop_left: self.crop_right,
-            crop_right: self.crop_left,
-            crop_top: self.crop_bottom,
-            crop_bottom: self.crop_top,
-            deblock_flags: Vec::new(),
-            deblock_stride: 0,
-            qp_map: Vec::new(),
-            alpha_plane,
-            full_range: self.full_range,
-            matrix_coeffs: self.matrix_coeffs,
-            color_primaries: self.color_primaries,
-            transfer_characteristics: self.transfer_characteristics,
-        })
+        Ok(())
     }
+}
 
-    /// Rotate the frame 270° clockwise (= 90° counter-clockwise), returning a new frame.
-    ///
-    /// Output dimensions are swapped: `(width, height)` becomes `(height, width)`.
-    /// Crop offsets are transformed accordingly.
-    fn rotate_270_cw(&self) -> Result<Self> {
-        let ow = self.width;
-        let oh = self.height;
-        let nw = oh;
-        let nh = ow;
-
-        // Rotate luma: dst(dx, dy) = src(ow-1-dy, dx)
-        let mut y_plane =
-            try_vec![0u16; (nw * nh) as usize].map_err(|_| at!(HevcError::AllocationFailed))?;
-        for dy in 0..nh {
-            for dx in 0..nw {
-                y_plane[(dy * nw + dx) as usize] = self.y_plane[(dx * ow + (ow - 1 - dy)) as usize];
-            }
-        }
-
-        // Rotate alpha plane
-        let alpha_plane = self
-            .alpha_plane
-            .as_ref()
-            .map(|alpha| -> Result<Vec<u16>> {
-                let mut rotated = try_vec![0u16; (nw * nh) as usize]
-                    .map_err(|_| at!(HevcError::AllocationFailed))?;
-                for dy in 0..nh {
-                    for dx in 0..nw {
-                        rotated[(dy * nw + dx) as usize] =
-                            alpha[(dx * ow + (ow - 1 - dy)) as usize];
-                    }
-                }
-                Ok(rotated)
-            })
-            .transpose()?;
-
-        // Rotate chroma planes
-        let (ocw, och) = self.chroma_dims();
-        let (cb_plane, cr_plane) = if ocw > 0 && och > 0 {
-            let ncw = och;
-            let nch = ocw;
-            let csz = (ncw * nch) as usize;
-            let mut cb = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            let mut cr = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            for dy in 0..nch {
-                for dx in 0..ncw {
-                    let si = dx as usize * ocw as usize + (ocw - 1 - dy) as usize;
-                    let di = dy as usize * ncw as usize + dx as usize;
-                    if si < self.cb_plane.len() {
-                        cb[di] = self.cb_plane[si];
-                        cr[di] = self.cr_plane[si];
-                    }
-                }
-            }
-            (cb, cr)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        Ok(Self {
-            width: nw,
-            height: nh,
-            y_plane,
-            cb_plane,
-            cr_plane,
-            bit_depth: self.bit_depth,
-            chroma_format: self.chroma_format,
-            crop_left: self.crop_top,
-            crop_right: self.crop_bottom,
-            crop_top: self.crop_right,
-            crop_bottom: self.crop_left,
-            deblock_flags: Vec::new(),
-            deblock_stride: 0,
-            qp_map: Vec::new(),
-            alpha_plane,
-            full_range: self.full_range,
-            matrix_coeffs: self.matrix_coeffs,
-            color_primaries: self.color_primaries,
-            transfer_characteristics: self.transfer_characteristics,
-        })
-    }
-
-    /// Mirror the frame about the vertical axis (left-right flip), returning a new frame.
-    ///
-    /// Dimensions remain the same. Left and right crop offsets are swapped.
-    fn mirror_horizontal(&self) -> Result<Self> {
-        let w = self.width;
-        let h = self.height;
-
-        let mut y_plane =
-            try_vec![0u16; (w * h) as usize].map_err(|_| at!(HevcError::AllocationFailed))?;
-        for dy in 0..h {
-            for dx in 0..w {
-                y_plane[(dy * w + dx) as usize] = self.y_plane[(dy * w + (w - 1 - dx)) as usize];
-            }
-        }
-
-        let alpha_plane = self
-            .alpha_plane
-            .as_ref()
-            .map(|alpha| -> Result<Vec<u16>> {
-                let mut mirrored = try_vec![0u16; (w * h) as usize]
-                    .map_err(|_| at!(HevcError::AllocationFailed))?;
-                for dy in 0..h {
-                    for dx in 0..w {
-                        mirrored[(dy * w + dx) as usize] = alpha[(dy * w + (w - 1 - dx)) as usize];
-                    }
-                }
-                Ok(mirrored)
-            })
-            .transpose()?;
-
-        let (cw, ch) = self.chroma_dims();
-        let (cb_plane, cr_plane) = if cw > 0 && ch > 0 {
-            let csz = (cw * ch) as usize;
-            let mut cb = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            let mut cr = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            for dy in 0..ch {
-                for dx in 0..cw {
-                    let si = dy as usize * cw as usize + (cw - 1 - dx) as usize;
-                    let di = dy as usize * cw as usize + dx as usize;
-                    if si < self.cb_plane.len() {
-                        cb[di] = self.cb_plane[si];
-                        cr[di] = self.cr_plane[si];
-                    }
-                }
-            }
-            (cb, cr)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        Ok(Self {
-            width: w,
-            height: h,
-            y_plane,
-            cb_plane,
-            cr_plane,
-            bit_depth: self.bit_depth,
-            chroma_format: self.chroma_format,
-            crop_left: self.crop_right,
-            crop_right: self.crop_left,
-            crop_top: self.crop_top,
-            crop_bottom: self.crop_bottom,
-            deblock_flags: Vec::new(),
-            deblock_stride: 0,
-            qp_map: Vec::new(),
-            alpha_plane,
-            full_range: self.full_range,
-            matrix_coeffs: self.matrix_coeffs,
-            color_primaries: self.color_primaries,
-            transfer_characteristics: self.transfer_characteristics,
-        })
-    }
-
-    /// Mirror the frame about the horizontal axis (top-bottom flip), returning a new frame.
-    ///
-    /// Dimensions remain the same. Top and bottom crop offsets are swapped.
-    fn mirror_vertical(&self) -> Result<Self> {
-        let w = self.width;
-        let h = self.height;
-
-        let mut y_plane =
-            try_vec![0u16; (w * h) as usize].map_err(|_| at!(HevcError::AllocationFailed))?;
-        for dy in 0..h {
-            for dx in 0..w {
-                y_plane[(dy * w + dx) as usize] = self.y_plane[((h - 1 - dy) * w + dx) as usize];
-            }
-        }
-
-        let alpha_plane = self
-            .alpha_plane
-            .as_ref()
-            .map(|alpha| -> Result<Vec<u16>> {
-                let mut mirrored = try_vec![0u16; (w * h) as usize]
-                    .map_err(|_| at!(HevcError::AllocationFailed))?;
-                for dy in 0..h {
-                    for dx in 0..w {
-                        mirrored[(dy * w + dx) as usize] = alpha[((h - 1 - dy) * w + dx) as usize];
-                    }
-                }
-                Ok(mirrored)
-            })
-            .transpose()?;
-
-        let (cw, ch) = self.chroma_dims();
-        let (cb_plane, cr_plane) = if cw > 0 && ch > 0 {
-            let csz = (cw * ch) as usize;
-            let mut cb = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            let mut cr = try_vec![0u16; csz].map_err(|_| at!(HevcError::AllocationFailed))?;
-            for dy in 0..ch {
-                for dx in 0..cw {
-                    let si = (ch - 1 - dy) as usize * cw as usize + dx as usize;
-                    let di = dy as usize * cw as usize + dx as usize;
-                    if si < self.cb_plane.len() {
-                        cb[di] = self.cb_plane[si];
-                        cr[di] = self.cr_plane[si];
-                    }
-                }
-            }
-            (cb, cr)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-
-        Ok(Self {
-            width: w,
-            height: h,
-            y_plane,
-            cb_plane,
-            cr_plane,
-            bit_depth: self.bit_depth,
-            chroma_format: self.chroma_format,
-            crop_left: self.crop_left,
-            crop_right: self.crop_right,
-            crop_top: self.crop_bottom,
-            crop_bottom: self.crop_top,
-            deblock_flags: Vec::new(),
-            deblock_stride: 0,
-            qp_map: Vec::new(),
-            alpha_plane,
-            full_range: self.full_range,
-            matrix_coeffs: self.matrix_coeffs,
-            color_primaries: self.color_primaries,
-            transfer_characteristics: self.transfer_characteristics,
-        })
-    }
+/// The bytes the largest plane of `frame` holds, which turning it allocates
+/// on top of the frame.
+pub(crate) fn largest_plane_bytes(frame: &DecodedFrame) -> u64 {
+    let samples = frame
+        .y_plane
+        .len()
+        .max(frame.cb_plane.len())
+        .max(frame.alpha_plane.as_ref().map_or(0, Vec::len));
+    samples as u64 * 2
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hevc::DecodedFrame;
 
     /// Build a small frame with distinct, deterministic per-plane pixel values.
     fn frame(w: u32, h: u32, chroma: u8) -> DecodedFrame {
@@ -442,6 +131,15 @@ mod tests {
         f
     }
 
+    /// `f` turned by each of `turns` in order.
+    fn turned(f: &DecodedFrame, turns: &[Turn]) -> DecodedFrame {
+        let mut f = f.clone();
+        for turn in turns {
+            turn.apply(&mut f).unwrap();
+        }
+        f
+    }
+
     fn planes_eq(a: &DecodedFrame, b: &DecodedFrame) -> bool {
         a.width == b.width
             && a.height == b.height
@@ -453,29 +151,21 @@ mod tests {
     #[test]
     fn rotate_90_swaps_dims_and_roundtrips() {
         let f = frame(4, 6, 1); // 4:2:0, even dims
-        let r1 = f.rotate_90_cw().unwrap();
+        let r1 = turned(&f, &[Turn::Cw90]);
         assert_eq!((r1.width, r1.height), (6, 4), "90° swaps w/h");
-        let back = f
-            .rotate_90_cw()
-            .unwrap()
-            .rotate_90_cw()
-            .unwrap()
-            .rotate_90_cw()
-            .unwrap()
-            .rotate_90_cw()
-            .unwrap();
+        let back = turned(&f, &[Turn::Cw90; 4]);
         assert!(planes_eq(&f, &back), "rotate_90 ×4 must be identity");
     }
 
     #[test]
     fn rotate_180_is_double_90_and_involution() {
         let f = frame(4, 6, 1);
-        let r180 = f.rotate_180().unwrap();
+        let r180 = turned(&f, &[Turn::Half]);
         assert_eq!((r180.width, r180.height), (4, 6));
-        let via_90 = f.rotate_90_cw().unwrap().rotate_90_cw().unwrap();
+        let via_90 = turned(&f, &[Turn::Cw90; 2]);
         assert!(planes_eq(&r180, &via_90), "rotate_180 == two rotate_90");
         assert!(
-            planes_eq(&f, &r180.rotate_180().unwrap()),
+            planes_eq(&f, &turned(&r180, &[Turn::Half])),
             "rotate_180 is an involution"
         );
     }
@@ -483,29 +173,28 @@ mod tests {
     #[test]
     fn rotate_270_inverts_90() {
         let f = frame(4, 6, 1);
-        let r270 = f.rotate_270_cw().unwrap();
+        let r270 = turned(&f, &[Turn::Cw270]);
         assert_eq!((r270.width, r270.height), (6, 4));
-        let back = f.rotate_90_cw().unwrap().rotate_270_cw().unwrap();
+        let back = turned(&f, &[Turn::Cw90, Turn::Cw270]);
         assert!(planes_eq(&f, &back), "rotate_270 inverts rotate_90");
     }
 
     #[test]
     fn mirrors_are_involutions_and_compose_to_180() {
         let f = frame(4, 6, 1);
-        let h = f.mirror_horizontal().unwrap();
+        let h = turned(&f, &[Turn::MirrorH]);
         assert_eq!((h.width, h.height), (4, 6));
         assert!(
-            planes_eq(&f, &h.mirror_horizontal().unwrap()),
+            planes_eq(&f, &turned(&h, &[Turn::MirrorH])),
             "mirror_h involution"
         );
-        let v = f.mirror_vertical().unwrap();
         assert!(
-            planes_eq(&f, &v.mirror_vertical().unwrap()),
+            planes_eq(&f, &turned(&f, &[Turn::MirrorV; 2])),
             "mirror_v involution"
         );
-        let hv = f.mirror_horizontal().unwrap().mirror_vertical().unwrap();
+        let hv = turned(&f, &[Turn::MirrorH, Turn::MirrorV]);
         assert!(
-            planes_eq(&hv, &f.rotate_180().unwrap()),
+            planes_eq(&hv, &turned(&f, &[Turn::Half])),
             "mirror_h∘mirror_v == rotate_180"
         );
     }

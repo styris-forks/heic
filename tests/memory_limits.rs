@@ -1439,8 +1439,8 @@ fn repeated_boxes_share_one_cap() {
 }
 
 /// A `rows`×`cols` grid of `example.heic`'s frame, each tile its own item,
-/// with that frame as its alpha.
-fn grid_with_alpha(t: &Tile, rows: u32, cols: u32) -> Vec<u8> {
+/// with `extra` properties on the grid and that frame as its alpha if `alpha`.
+fn grid_of(t: &Tile, rows: u32, cols: u32, extra: Vec<Vec<u8>>, alpha: bool) -> Vec<u8> {
     let mut f = Heif {
         primary: 1,
         ..Default::default()
@@ -1448,15 +1448,19 @@ fn grid_with_alpha(t: &Tile, rows: u32, cols: u32) -> Vec<u8> {
     let config = f.prop(hvcc(&t.config, &t.nals()));
     let size = f.prop(ispe(t.width, t.height));
     let (w, h) = (t.width * cols, t.height * rows);
-    let grid_size = f.prop(ispe(w, h));
+    let mut grid_props = vec![f.prop(ispe(w, h))];
+    grid_props.extend(extra.into_iter().map(|p| f.prop(p)));
     let desc = f.blob(grid_descriptor(rows, cols, w, h));
-    f.item(1, b"grid", vec![desc], vec![grid_size]);
+    f.item(1, b"grid", vec![desc], grid_props);
     let tiles = (rows * cols) as u16;
     for id in 2..2 + tiles {
         let blob = f.blob(t.data.clone());
         f.item(id, b"hvc1", vec![blob], vec![config, size]);
     }
     f.refs.push((*b"dimg", 1, (2..2 + tiles).collect()));
+    if !alpha {
+        return f.build();
+    }
     let alpha = f.prop(auxc("urn:mpeg:hevc:2015:auxid:1"));
     let blob = f.blob(t.data.clone());
     f.item(2 + tiles, b"hvc1", vec![blob], vec![config, size, alpha]);
@@ -1471,7 +1475,7 @@ fn grid_with_alpha(t: &Tile, rows: u32, cols: u32) -> Vec<u8> {
 fn rows_are_written_straight_into_the_sink() {
     let _s = serial();
     let t = Tile::new();
-    let file = grid_with_alpha(&t, 3, 3);
+    let file = grid_of(&t, 3, 3, vec![], true);
     let mut unlimited = Limits::default();
     unlimited.max_memory_bytes = None;
     let (into, into_peak) = decode_by("decode_into", &file, &unlimited);
@@ -1482,4 +1486,43 @@ fn rows_are_written_straight_into_the_sink() {
         mib(into_peak),
         mib(rows_peak)
     );
+}
+
+/// A rotation or mirror turns the frame a plane at a time, holding the frame
+/// and one new plane rather than two whole frames.
+#[test]
+fn orientation_turns_a_plane_at_a_time() {
+    let _s = serial();
+    let t = Tile::new();
+    let mut unlimited = Limits::default();
+    unlimited.max_memory_bytes = None;
+    let (rows, cols) = (3, 3);
+    let (w, h) = (t.width * cols, t.height * rows);
+    let (_, upright) = decode_by(
+        "decode_yuv",
+        &grid_of(&t, rows, cols, vec![], false),
+        &unlimited,
+    );
+    let turning = frame_bytes(w, h) + w as usize * h as usize * 2;
+    let mut failures = Vec::new();
+    for (name, prop) in [
+        ("90°", irot(3)),
+        ("180°", irot(2)),
+        ("270°", irot(1)),
+        ("mirrored", bx(b"imir", &[1])),
+    ] {
+        let file = grid_of(&t, rows, cols, vec![prop], false);
+        for path in ["decode_yuv", "decode_into"] {
+            let (out, peak) = decode_by(path, &file, &unlimited);
+            if out != "Ok" || peak > upright.max(turning) + UNCOUNTED {
+                failures.push(format!(
+                    "{name} through {path}: {out}, peak {}, upright {}, frame and a plane {}",
+                    mib(peak),
+                    mib(upright),
+                    mib(turning)
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

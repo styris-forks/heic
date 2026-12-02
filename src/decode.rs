@@ -12,7 +12,7 @@ use whereat::{ResultAtExt, at};
 use crate::budget::{Charge, Metered};
 use crate::error::check_stop;
 use crate::heif::{self, CleanAperture, ColorInfo, FourCC, ItemType, Transform};
-use crate::hevc::transforms::DecodedFrameTransformExt;
+use crate::hevc::transforms::{Turn, largest_plane_bytes};
 use crate::{
     DecodeOutput, GainMapOrigin, HdrGainMap, HeicError, Limits, PixelLayout, Result, floor_f64,
     round_f64,
@@ -200,19 +200,13 @@ pub(crate) fn item_data<'a>(
     Ok(Metered::new(container.get_item_data(id)?, charge))
 }
 
-/// What a rotated or mirrored copy of `frame` holds: its planes and alpha,
-/// without the per-block maps only the decoder uses.
-fn plane_bytes(frame: &crate::hevc::DecodedFrame) -> u64 {
+/// What a decoded frame holds: its planes, alpha and per-block maps.
+pub(crate) fn held_bytes(frame: &crate::hevc::DecodedFrame) -> u64 {
     let samples = frame.y_plane.len()
         + frame.cb_plane.len()
         + frame.cr_plane.len()
         + frame.alpha_plane.as_ref().map_or(0, Vec::len);
-    samples as u64 * 2
-}
-
-/// What a decoded frame holds: its planes, alpha and per-block maps.
-pub(crate) fn held_bytes(frame: &crate::hevc::DecodedFrame) -> u64 {
-    plane_bytes(frame) + (frame.deblock_flags.len() + frame.qp_map.len()) as u64
+    samples as u64 * 2 + (frame.deblock_flags.len() + frame.qp_map.len()) as u64
 }
 
 /// `frame`'s visible pixels in `layout`, charged before they're made.
@@ -586,44 +580,32 @@ fn decode_item(
     // composition. When orientation is skipped, the pixels stay in stored
     // orientation and the caller reports the orientation on `ImageInfo`.
     let apply_orientation = budget.apply_orientation || budget.depth > 0;
-    // Each mirror or rotation makes a new frame while the old one is held.
-    if apply_orientation
-        && item
-            .transforms
-            .iter()
-            .any(|t| matches!(t, Transform::Mirror(_) | Transform::Rotation(_)))
-    {
-        limits.check_memory(held_bytes(&frame).saturating_mul(2))?;
-    }
     for transform in &item.transforms {
-        match transform {
+        let turn = match transform {
             Transform::CleanAperture(clap) => {
                 apply_clean_aperture(&mut frame, clap);
-            }
-            // The new frame is charged before it's made, and the old one is
-            // given back once it's replaced.
-            Transform::Mirror(mirror) if apply_orientation => {
-                let charge = limits.budget.charge(plane_bytes(&frame))?;
-                let mirrored = match mirror.axis {
-                    0 => frame.mirror_vertical(),
-                    1 => frame.mirror_horizontal(),
-                    _ => continue,
-                };
-                frame = Metered::new(mirrored.map_err(crate::error::hevc_at).at()?, charge);
-            }
-            Transform::Rotation(rotation) if apply_orientation => {
-                let charge = limits.budget.charge(plane_bytes(&frame))?;
-                let rotated = match rotation.angle {
-                    90 => frame.rotate_90_cw(),
-                    180 => frame.rotate_180(),
-                    270 => frame.rotate_270_cw(),
-                    _ => continue,
-                };
-                frame = Metered::new(rotated.map_err(crate::error::hevc_at).at()?, charge);
+                continue;
             }
             // Orientation skipped (apply_orientation == false at the primary item).
-            Transform::Mirror(_) | Transform::Rotation(_) => {}
-        }
+            _ if !apply_orientation => continue,
+            Transform::Mirror(mirror) => match mirror.axis {
+                0 => Turn::MirrorV,
+                1 => Turn::MirrorH,
+                _ => continue,
+            },
+            Transform::Rotation(rotation) => match rotation.angle {
+                90 => Turn::Cw90,
+                180 => Turn::Half,
+                270 => Turn::Cw270,
+                _ => continue,
+            },
+        };
+        // The frame turns a plane at a time, so one new plane is held on top
+        // of it at once.
+        let plane = largest_plane_bytes(&frame);
+        limits.check_memory(held_bytes(&frame).saturating_add(plane))?;
+        let _turning = limits.budget.charge(plane)?;
+        turn.apply(&mut frame).map_err(crate::error::hevc_at).at()?;
     }
 
     Ok(frame)
