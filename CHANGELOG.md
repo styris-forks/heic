@@ -18,6 +18,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ### Fixed
 
+- `VideoDecoder` treats a reference or collocated picture whose size, chroma format or depth differs from the current SPS as missing. A stream that changed them without an IRAP had pictures predicted from ones of another shape, and a monochrome reference for a 4:2:0 picture made chroma motion compensation clamp to a range of -1 and panic. Found with `fuzz_hevc_video`. Seed: `fuzz/regression/crash-video-reference-of-another-format`.
+
 - A PPS whose `log2_parallel_merge_level_minus2` is over 4 is refused, as the merge level can't exceed the largest CTB (2^6). It was cast to `u8` unchecked and used as a shift, which overflowed for values of 30 or more: a panic in debug builds and wrong merge candidates in release. Found with `fuzz_hevc_video`. Seed: `fuzz/regression/crash-video-parallel-merge-level-shift`.
 
 - `VideoDecoder` refuses a non-IDR slice whose SPS has no short-term reference picture sets, where it indexed the first of an empty list and panicked. Found with `fuzz_hevc_video`. The fuzz regression suite now replays every seed through `VideoDecoder` too. Seed: `fuzz/regression/crash-video-empty-short-term-rps`.

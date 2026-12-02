@@ -805,11 +805,8 @@ impl VideoDecoder {
             let mut frames = Vec::with_capacity(max_dpb_slot);
             for slot in 0..max_dpb_slot {
                 if slot < needed.len() && needed[slot] {
-                    if let Some(entry) = self.dpb.get(slot) {
-                        frames.push(Some(clone_frame_for_ref(&entry.frame)));
-                    } else {
-                        frames.push(None);
-                    }
+                    let entry = self.dpb.get(slot).filter(|e| fits(&e.frame, &sps));
+                    frames.push(entry.map(|e| clone_frame_for_ref(&e.frame)));
                 } else {
                     frames.push(None);
                 }
@@ -839,7 +836,8 @@ impl VideoDecoder {
                 .unwrap_or(-1);
 
             if col_dpb_idx >= 0 {
-                self.dpb.get(col_dpb_idx as usize).map(|entry| {
+                let col = self.dpb.get(col_dpb_idx as usize);
+                col.filter(|e| fits(&e.frame, &sps)).map(|entry| {
                     let min_pu = ((1u32 << sps.log2_min_cb_size()) / 2).max(1);
                     ctu::OwnedCollocatedFrame {
                         mv_info: entry.mv_info.clone(),
@@ -997,6 +995,16 @@ impl VideoDecoder {
 }
 
 /// Clone a DecodedFrame's planes for use as a reference (no deblock/qp metadata needed).
+/// Whether `frame`, decoded under an earlier SPS, has the size, chroma format
+/// and depth of a picture decoded under `sps`, so it can be predicted from.
+/// A stream that changes them without an IRAP leaves pictures that can't be.
+fn fits(frame: &DecodedFrame, sps: &params::Sps) -> bool {
+    frame.width == sps.pic_width_in_luma_samples
+        && frame.height == sps.pic_height_in_luma_samples
+        && frame.chroma_format == sps.chroma_format_idc
+        && frame.bit_depth == sps.bit_depth_y()
+}
+
 fn clone_frame_for_ref(f: &DecodedFrame) -> DecodedFrame {
     // Clone everything, then drop the transient decode-time metadata that
     // reference frames don't need (saves memory across the DPB).
