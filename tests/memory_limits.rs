@@ -1678,3 +1678,28 @@ fn streamed_grids_use_the_whole_frame_conversion() {
     assert!(into == whole.data, "decode_into differs from decode");
     assert!(strips == whole.data, "decode_rows differs from decode");
 }
+
+/// The probe reports the size a decode gives, so a caller sizing its buffer
+/// from it can't be made to allocate more. A `clap` can only crop, so one
+/// claiming more than the image has is ignored by both, where the probe
+/// reported 60,000×60,000 for a 1280×854 image.
+#[test]
+fn the_probe_reports_what_a_clean_aperture_crops_to() {
+    let _s = serial();
+    let t = Tile::new();
+    let limits = Limits::default();
+    for (name, aperture) in [
+        ("larger", clap(60_000, 60_000, 0, 0)),
+        ("wider", clap(60_000, t.height - 10, 0, 0)),
+        ("smaller", clap(t.width - 100, t.height - 60, 5, -3)),
+    ] {
+        let file = single_with(&t, vec![aperture]);
+        let info = heic::ImageInfo::from_bytes(&file).unwrap();
+        let decoded = request(&file, &limits).decode().unwrap();
+        assert_eq!(
+            (info.width, info.height),
+            (decoded.width, decoded.height),
+            "a {name} clean aperture"
+        );
+    }
+}

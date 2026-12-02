@@ -603,9 +603,10 @@ fn apply_transform_dimensions(
             heif::Transform::Rotation(rot) if rot.angle == 90 || rot.angle == 270 => {
                 core::mem::swap(&mut w, &mut h);
             }
+            // A clean aperture can only crop, as the decode applies it.
             heif::Transform::CleanAperture(clap) if clap.width_d > 0 && clap.height_d > 0 => {
-                w = clap.width_n / clap.width_d;
-                h = clap.height_n / clap.height_d;
+                w = w.min(clap.width_n / clap.width_d);
+                h = h.min(clap.height_n / clap.height_d);
             }
             _ => {} // mirror, 0°, 180° don't change dimensions
         }
