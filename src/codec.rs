@@ -520,26 +520,31 @@ impl HeicDecodeJob {
 
         // Stream decode via native decode_rows, adapting to zencodec sink
         let probe_width = probe_info.as_ref().map_or(0, |pi| pi.width);
+        // The adapter's strips are charged to the decode's own budget.
+        let limits = self
+            .native_limits()
+            .as_ref()
+            .unwrap_or(&crate::decode::DEFAULT_LIMITS)
+            .metered();
         let mut adapter = RowSinkAdapter {
             inner: sink,
             descriptor: desc,
             width: probe_width,
             strip_buf: alloc::vec::Vec::new(),
+            limits: limits.clone(),
+            strip_charge: crate::budget::Charge::NONE,
             pending_y: None,
             pending_height: 0,
             deferred_error: None,
         };
 
         let thread_count = policy_to_threads(self.limits.threading());
-        let native_limits = self.native_limits();
         let mut req = self
             .config
             .inner
             .decode_request(&data)
-            .with_output_layout(layout);
-        if let Some(ref limits) = native_limits {
-            req = req.with_limits(limits);
-        }
+            .with_output_layout(layout)
+            .with_limits(&limits);
         if let Some(ref stop) = self.stop {
             req = req.with_stop(stop);
         }
@@ -780,6 +785,9 @@ struct RowSinkAdapter<'a> {
     descriptor: PixelDescriptor,
     width: u32,
     strip_buf: alloc::vec::Vec<u8>,
+    /// The decode's limits, whose budget `strip_buf` is charged to.
+    limits: crate::Limits,
+    strip_charge: crate::budget::Charge,
     /// Pending strip that was written by the native decoder but not yet
     /// flushed to the zencodec sink.
     pending_y: Option<u32>,
@@ -824,8 +832,9 @@ impl RowSinkAdapter<'_> {
     }
 }
 
-impl crate::RowSink for RowSinkAdapter<'_> {
-    fn demand(&mut self, y: u32, height: u32, min_bytes: usize) -> &mut [u8] {
+impl RowSinkAdapter<'_> {
+    /// Flushes the previous strip and records the next one as pending.
+    fn start_strip(&mut self, y: u32, height: u32, min_bytes: usize) {
         // Infer width if not set from probe
         if self.width == 0 {
             let bpp = self.descriptor.bytes_per_pixel();
@@ -840,10 +849,29 @@ impl crate::RowSink for RowSinkAdapter<'_> {
         // Record this strip as pending
         self.pending_y = Some(y);
         self.pending_height = height;
+    }
+}
 
+impl crate::RowSink for RowSinkAdapter<'_> {
+    fn demand(&mut self, y: u32, height: u32, min_bytes: usize) -> &mut [u8] {
+        self.start_strip(y, height, min_bytes);
         // Return buffer for the native decoder to write into
         self.strip_buf.resize(min_bytes, 0);
         &mut self.strip_buf[..min_bytes]
+    }
+
+    /// The strip buffer is charged to the decode's budget before it grows,
+    /// and the old buffer's charge is given back once it's replaced.
+    fn try_demand(&mut self, y: u32, height: u32, min_bytes: usize) -> crate::Result<&mut [u8]> {
+        self.start_strip(y, height, min_bytes);
+        if min_bytes > self.strip_buf.len() {
+            let charge = self.limits.budget.charge(min_bytes as u64)?;
+            let mut strip = crate::try_with_capacity(min_bytes)?;
+            strip.resize(min_bytes, 0);
+            self.strip_buf = strip;
+            self.strip_charge = charge;
+        }
+        Ok(&mut self.strip_buf[..min_bytes])
     }
 }
 
@@ -930,103 +958,76 @@ impl HeicDecoder<'_> {
         // `report_orientation` below then correctly reports Identity.
         let apply_orientation = apply_orientation || reconstructing;
 
-        let (buf, width, height, has_alpha): (PixelBuffer, u32, u32, bool) =
-            if is_16bit(negotiated) && !reconstructing {
-                // 16-bit path: decode to YCbCr frame, then convert at full precision.
-                let mut req = self
-                    .config
-                    .inner
-                    .decode_request(data)
-                    .with_apply_orientation(apply_orientation);
-                if let Some(ref limits) = self.limits {
-                    req = req.with_limits(limits);
-                }
-                if let Some(ref stop) = self.stop {
-                    req = req.with_stop(stop);
-                }
-                if self.thread_count > 0 {
-                    req = req.with_max_threads(self.thread_count);
-                }
-                let frame = req.decode_yuv()?;
-
-                let has_alpha = frame.alpha_plane.is_some();
-                let w = frame.cropped_width();
-                let h = frame.cropped_height();
-
-                let wants_alpha = negotiated == PixelDescriptor::RGBA16_SRGB;
-                crate::decode::check_output(
-                    self.limits
-                        .as_ref()
-                        .unwrap_or(&crate::decode::DEFAULT_LIMITS),
-                    &frame,
-                    if has_alpha || wants_alpha { 8 } else { 6 },
-                )?;
-                if has_alpha || wants_alpha {
-                    let desc = cicp_descriptor(
-                        PixelDescriptor::RGBA16_SRGB,
-                        frame.color_primaries as u16,
-                        frame.transfer_characteristics as u16,
-                    );
-                    let rgba_data = frame.to_rgba16().map_err(crate::error::at_core)?;
-                    let pixels = u16_vec_to_rgba(rgba_data);
-                    let pb = PixelBuffer::from_pixels_erased(pixels, w, h)
-                        .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
-                        .with_descriptor(desc);
-                    (state_widened_depth(pb, frame.bit_depth), w, h, true)
-                } else {
-                    let desc = cicp_descriptor(
-                        PixelDescriptor::RGB16_SRGB,
-                        frame.color_primaries as u16,
-                        frame.transfer_characteristics as u16,
-                    );
-                    let rgb_data = frame.to_rgb16().map_err(crate::error::at_core)?;
-                    let pixels = u16_vec_to_rgb(rgb_data);
-                    let pb = PixelBuffer::from_pixels_erased(pixels, w, h)
-                        .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
-                        .with_descriptor(desc);
-                    (state_widened_depth(pb, frame.bit_depth), w, h, false)
-                }
+        // One budget for the whole decode, gain map and depth included. The
+        // output's charge is held until the output is handed back.
+        let limits = self
+            .limits
+            .as_ref()
+            .unwrap_or(&crate::decode::DEFAULT_LIMITS)
+            .metered();
+        let (buf, width, height, has_alpha, mut held) = if is_16bit(negotiated) && !reconstructing {
+            // 16-bit path: decode to YCbCr frame, then convert at full precision.
+            let mut req = self
+                .config
+                .inner
+                .decode_request(data)
+                .with_apply_orientation(apply_orientation)
+                .with_limits(&limits);
+            if let Some(ref stop) = self.stop {
+                req = req.with_stop(stop);
+            }
+            if self.thread_count > 0 {
+                req = req.with_max_threads(self.thread_count);
+            }
+            let frame = req.frame(&limits)?;
+            let wants_alpha = negotiated == PixelDescriptor::RGBA16_SRGB;
+            let (pb, charge, has_alpha) = widen_frame(&frame, wants_alpha, &limits)?;
+            (
+                pb,
+                frame.cropped_width(),
+                frame.cropped_height(),
+                has_alpha,
+                charge,
+            )
+        } else {
+            // 8-bit path: use negotiated layout for decode.
+            // ReconstructHdr forces RGBA8 — `apply_gainmap` consumes 8-bit
+            // SDR input (gain-map HEICs carry an 8-bit SDR base by design).
+            let layout = if reconstructing {
+                crate::PixelLayout::Rgba8
             } else {
-                // 8-bit path: use negotiated layout for decode.
-                // ReconstructHdr forces RGBA8 — `apply_gainmap` consumes 8-bit
-                // SDR input (gain-map HEICs carry an 8-bit SDR base by design).
-                let layout = if reconstructing {
-                    crate::PixelLayout::Rgba8
-                } else {
-                    descriptor_to_layout(negotiated)
-                };
-                let mut req = self
-                    .config
-                    .inner
-                    .decode_request(data)
-                    .with_output_layout(layout)
-                    .with_apply_orientation(apply_orientation);
-                if let Some(ref limits) = self.limits {
-                    req = req.with_limits(limits);
-                }
-                if let Some(ref stop) = self.stop {
-                    req = req.with_stop(stop);
-                }
-                if self.thread_count > 0 {
-                    req = req.with_max_threads(self.thread_count);
-                }
-                let native_output = req.decode()?;
-                let has_alpha =
-                    layout == crate::PixelLayout::Rgba8 || layout == crate::PixelLayout::Bgra8;
-                let w = native_output.width;
-                let h = native_output.height;
-                let mut pb = raw_to_pixel_buffer(native_output.data, w, h, native_output.layout)?;
-                // Apply CICP from probe
-                if let Some(ref pi) = probe_info {
-                    let desc = cicp_descriptor(
-                        pb.descriptor(),
-                        pi.color_primaries,
-                        pi.transfer_characteristics,
-                    );
-                    pb = pb.with_descriptor(desc);
-                }
-                (pb, w, h, has_alpha)
+                descriptor_to_layout(negotiated)
             };
+            let mut req = self
+                .config
+                .inner
+                .decode_request(data)
+                .with_output_layout(layout)
+                .with_apply_orientation(apply_orientation)
+                .with_limits(&limits);
+            if let Some(ref stop) = self.stop {
+                req = req.with_stop(stop);
+            }
+            if self.thread_count > 0 {
+                req = req.with_max_threads(self.thread_count);
+            }
+            let (native_output, charge) = req.decode_under(&limits)?.into_parts();
+            let has_alpha =
+                layout == crate::PixelLayout::Rgba8 || layout == crate::PixelLayout::Bgra8;
+            let w = native_output.width;
+            let h = native_output.height;
+            let mut pb = raw_to_pixel_buffer(native_output.data, w, h, native_output.layout)?;
+            // Apply CICP from probe
+            if let Some(ref pi) = probe_info {
+                let desc = cicp_descriptor(
+                    pb.descriptor(),
+                    pi.color_primaries,
+                    pi.transfer_characteristics,
+                );
+                pb = pb.with_descriptor(desc);
+            }
+            (pb, w, h, has_alpha, charge)
+        };
 
         // Build ImageInfo with all available metadata.
         // Parse the HEIF container once for all metadata extraction.
@@ -1082,10 +1083,14 @@ impl HeicDecoder<'_> {
         // Native HDR reconstruction: apply the gain map to the SDR base
         // before packaging the output.
         let (buf, info) = if reconstructing {
+            let (gain_map, charge) =
+                crate::decode::decode_gain_map(data, &limits, &[crate::Backend::Rust])?
+                    .into_parts();
+            held.absorb(charge);
             reconstruct_hdr_base(
                 buf,
                 info,
-                data,
+                gain_map,
                 container.as_ref(),
                 reconstruct_target.flatten(),
                 preferred,
@@ -1119,7 +1124,10 @@ impl HeicDecoder<'_> {
             // (ReconstructHdr consumed the gain map above — `reconstructing`
             // and `surface_components` are never both true.)
             if (self.extract_gain_map || surface_components) && pi.has_gain_map {
-                let gain_map = crate::decode::decode_gain_map(data, &[crate::Backend::Rust])?;
+                let (gain_map, charge) =
+                    crate::decode::decode_gain_map(data, &limits, &[crate::Backend::Rust])?
+                        .into_parts();
+                held.absorb(charge);
                 if surface_components {
                     // heic surfaces gain maps as luma-only gray8; params come
                     // from the ISO 21496-1 tmap payload when present, else
@@ -1136,6 +1144,7 @@ impl HeicDecoder<'_> {
                         gain_map.height,
                         1,
                     );
+                    held.absorb(limits.budget.charge(gain_map.data.len() as u64)?);
                     let pixels = zenpixels::PixelBuffer::from_vec(
                         gain_map.data.clone(),
                         gain_map.width,
@@ -1157,7 +1166,8 @@ impl HeicDecoder<'_> {
             // Decode and attach the depth map if requested and present.
             if self.extract_depth
                 && pi.has_depth
-                && let Ok(depth_map) = crate::decode::decode_depth(data, &[crate::Backend::Rust])
+                && let Ok(depth_map) =
+                    crate::decode::decode_depth(data, &limits, &[crate::Backend::Rust])
             {
                 output.extensions_mut().insert(depth_map);
             }
@@ -1171,8 +1181,9 @@ impl HeicDecoder<'_> {
 
 /// Grid image state for tile-row streaming.
 struct GridState {
-    tile_data: alloc::vec::Vec<alloc::vec::Vec<u8>>,
+    tile_data: crate::budget::Metered<alloc::vec::Vec<alloc::vec::Vec<u8>>>,
     tile_config: crate::heif::HevcDecoderConfig,
+    /// Each tile's limits, which carry the decode's budget.
     tile_limits: crate::Limits,
     rows: u32,
     cols: u32,
@@ -1194,6 +1205,7 @@ pub struct HeicStreamDecoder {
     grid: Option<GridState>,
     current_grid_row: u32,
     strip_buffer: alloc::vec::Vec<u8>,
+    strip_charge: crate::budget::Charge,
     full_pixels: Option<PixelBuffer>,
     stop: Option<zencodec::StopToken>,
 }
@@ -1217,6 +1229,9 @@ impl HeicStreamDecoder {
 
         // Probe for metadata
         let probe_info = crate::ImageInfo::from_bytes(data).ok();
+        // One budget for the whole stream, kept by the grid's tile limits
+        // for as long as rows are decoded.
+        let limits = limits.unwrap_or(&crate::decode::DEFAULT_LIMITS).metered();
 
         let config = crate::DecoderConfig::new();
         let pi = probe_info
@@ -1242,7 +1257,7 @@ impl HeicStreamDecoder {
         if pi.bit_depth <= 8
             && !pi.has_alpha
             && let Some(grid_state) =
-                Self::try_init_grid(container.as_ref(), data, preferred, limits, stop_ref, pi)?
+                Self::try_init_grid(container.as_ref(), data, preferred, &limits, stop_ref, pi)?
         {
             let descriptor = cicp_descriptor(
                 layout_to_descriptor(grid_state.layout),
@@ -1256,6 +1271,7 @@ impl HeicStreamDecoder {
                 grid: Some(grid_state),
                 current_grid_row: 0,
                 strip_buffer: alloc::vec::Vec::new(),
+                strip_charge: crate::budget::Charge::NONE,
                 full_pixels: None,
                 stop: owned_stop,
             });
@@ -1270,62 +1286,27 @@ impl HeicStreamDecoder {
         })?;
 
         let pixels: PixelBuffer = if is_16bit(negotiated) {
-            let mut req = config.decode_request(data);
-            if let Some(lim) = limits {
-                req = req.with_limits(lim);
-            }
-            req = req.with_stop(stop_ref);
+            let mut req = config
+                .decode_request(data)
+                .with_limits(&limits)
+                .with_stop(stop_ref);
             if thread_count > 0 {
                 req = req.with_max_threads(thread_count);
             }
-            let frame = req.decode_yuv()?;
-            let has_alpha = frame.alpha_plane.is_some();
-
+            let frame = req.frame(&limits)?;
             let wants_alpha = negotiated == PixelDescriptor::RGBA16_SRGB;
-            crate::decode::check_output(
-                limits.unwrap_or(&crate::decode::DEFAULT_LIMITS),
-                &frame,
-                if has_alpha || wants_alpha { 8 } else { 6 },
-            )?;
-            if has_alpha || wants_alpha {
-                let desc = cicp_descriptor(
-                    PixelDescriptor::RGBA16_SRGB,
-                    frame.color_primaries as u16,
-                    frame.transfer_characteristics as u16,
-                );
-                let pixels = u16_vec_to_rgba(frame.to_rgba16().map_err(crate::error::at_core)?);
-                let w = frame.cropped_width();
-                let h = frame.cropped_height();
-                let widened = PixelBuffer::from_pixels_erased(pixels, w, h)
-                    .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
-                    .with_descriptor(desc);
-                state_widened_depth(widened, frame.bit_depth)
-            } else {
-                let desc = cicp_descriptor(
-                    PixelDescriptor::RGB16_SRGB,
-                    frame.color_primaries as u16,
-                    frame.transfer_characteristics as u16,
-                );
-                let rgb_data = frame.to_rgb16().map_err(crate::error::at_core)?;
-                let pixels = u16_vec_to_rgb(rgb_data);
-                let w = frame.cropped_width();
-                let h = frame.cropped_height();
-                let widened = PixelBuffer::from_pixels_erased(pixels, w, h)
-                    .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
-                    .with_descriptor(desc);
-                state_widened_depth(widened, frame.bit_depth)
-            }
+            widen_frame(&frame, wants_alpha, &limits)?.0
         } else {
             let layout = descriptor_to_layout(negotiated);
-            let mut req = config.decode_request(data).with_output_layout(layout);
-            if let Some(lim) = limits {
-                req = req.with_limits(lim);
-            }
-            req = req.with_stop(stop_ref);
+            let mut req = config
+                .decode_request(data)
+                .with_output_layout(layout)
+                .with_limits(&limits)
+                .with_stop(stop_ref);
             if thread_count > 0 {
                 req = req.with_max_threads(thread_count);
             }
-            let native_output = req.decode()?;
+            let native_output = req.decode_under(&limits)?.into_inner();
             let mut pb = raw_to_pixel_buffer(
                 native_output.data,
                 native_output.width,
@@ -1349,6 +1330,7 @@ impl HeicStreamDecoder {
             grid: None,
             current_grid_row: 0,
             strip_buffer: alloc::vec::Vec::new(),
+            strip_charge: crate::budget::Charge::NONE,
             full_pixels: Some(pixels),
             stop: owned_stop,
         })
@@ -1361,7 +1343,7 @@ impl HeicStreamDecoder {
         pre_parsed: Option<&crate::heif::HeifContainer<'_>>,
         data: &[u8],
         preferred: &[PixelDescriptor],
-        limits: Option<&crate::Limits>,
+        limits: &crate::Limits,
         stop: &dyn enough::Stop,
         _probe_info: &crate::ImageInfo,
     ) -> Result<Option<GridState>, At<HeicError>> {
@@ -1402,14 +1384,6 @@ impl HeicStreamDecoder {
             return Ok(None);
         }
 
-        // Always enforce the default resource ceiling when the caller passed no
-        // explicit Limits. The old `if let Some(lim)` skipped the check entirely
-        // in the common default-construction case, so a crafted grid with the
-        // 32-bit-dims flag and output_width/height up to 0xFFFFFFFF drove an
-        // uncapped allocation (OOM on 64-bit; usize-overflow undersized strip
-        // buffer + OOB index on 32-bit/wasm). Mirror the parent's
-        // try_decode_grid_streaming, which uses limits.unwrap_or(&DEFAULT_LIMITS).
-        let limits = limits.unwrap_or(&crate::decode::DEFAULT_LIMITS);
         let grid = crate::decode::Grid::parse(container, &primary_item, limits)?;
         let tile_config = grid
             .first_tile
@@ -1442,11 +1416,7 @@ impl HeicStreamDecoder {
             _ => None,
         };
 
-        let tile_data: alloc::vec::Vec<alloc::vec::Vec<u8>> = grid
-            .tile_data(container)?
-            .into_iter()
-            .map(alloc::borrow::Cow::into_owned)
-            .collect();
+        let tile_data = grid.owned_tile_data(container, limits)?;
 
         Ok(Some(GridState {
             tile_data,
@@ -1497,7 +1467,15 @@ impl HeicStreamDecoder {
             .and_then(|v| v.checked_mul(bpp))
             .ok_or_else(|| at!(HeicError::InvalidData("grid strip size overflow")))?;
 
-        self.strip_buffer.resize(strip_bytes, 0);
+        if strip_bytes > self.strip_buffer.len() {
+            let charge = grid.tile_limits.budget.charge(strip_bytes as u64)?;
+            let mut strip = crate::try_with_capacity(strip_bytes)?;
+            strip.resize(strip_bytes, 0);
+            self.strip_buffer = strip;
+            self.strip_charge = charge;
+        } else {
+            self.strip_buffer.truncate(strip_bytes);
+        }
 
         let cols = grid.cols as usize;
         let row_start = row as usize * cols;
@@ -2043,7 +2021,7 @@ fn extract_gain_map_info(
 fn reconstruct_hdr_base(
     sdr: PixelBuffer,
     mut info: ImageInfo,
-    data: &[u8],
+    gain_map: crate::HdrGainMap,
     container: Option<&crate::heif::HeifContainer<'_>>,
     target_headroom: Option<f32>,
     preferred: &[PixelDescriptor],
@@ -2054,7 +2032,6 @@ fn reconstruct_hdr_base(
     /// SDR reference white (cd/m²) — 1.0 in the linear output maps here.
     const SDR_WHITE_NITS: f32 = 203.0;
 
-    let gain_map = crate::decode::decode_gain_map(data, &[crate::Backend::Rust])?;
     let params = gain_map_params_from(&gain_map, container).ok_or_else(|| {
         at!(HeicError::InvalidData(
             "ReconstructHdr: no gain-map parameters (neither ISO 21496-1 tmap \
@@ -2182,6 +2159,45 @@ fn state_widened_depth(mut buffer: PixelBuffer, bits: u8) -> PixelBuffer {
         let _ = buffer.set_exact_depth(Some(exact));
     }
     buffer
+}
+
+/// `frame` widened to 16-bit RGBA when it has alpha or `wants_alpha`, or to
+/// RGB otherwise, checked and charged against `limits` before it's made.
+/// Returns the buffer, its charge, and whether it has alpha.
+fn widen_frame(
+    frame: &crate::hevc::DecodedFrame,
+    wants_alpha: bool,
+    limits: &crate::Limits,
+) -> Result<(PixelBuffer, crate::budget::Charge, bool), At<HeicError>> {
+    let alpha = frame.alpha_plane.is_some() || wants_alpha;
+    let bytes_per_pixel = if alpha { 8 } else { 6 };
+    crate::decode::check_output(limits, frame, bytes_per_pixel)?;
+    let (w, h) = (frame.cropped_width(), frame.cropped_height());
+    let charge = limits
+        .budget
+        .charge(u64::from(w) * u64::from(h) * bytes_per_pixel)?;
+    let primaries = frame.color_primaries as u16;
+    let transfer = frame.transfer_characteristics as u16;
+    let widened = if alpha {
+        let pixels = u16_vec_to_rgba(frame.to_rgba16().map_err(crate::error::at_core)?);
+        PixelBuffer::from_pixels_erased(pixels, w, h)
+            .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
+            .with_descriptor(cicp_descriptor(
+                PixelDescriptor::RGBA16_SRGB,
+                primaries,
+                transfer,
+            ))
+    } else {
+        let pixels = u16_vec_to_rgb(frame.to_rgb16().map_err(crate::error::at_core)?);
+        PixelBuffer::from_pixels_erased(pixels, w, h)
+            .map_err_at(|_| HeicError::InvalidData("pixel count mismatch"))?
+            .with_descriptor(cicp_descriptor(
+                PixelDescriptor::RGB16_SRGB,
+                primaries,
+                transfer,
+            ))
+    };
+    Ok((state_widened_depth(widened, frame.bit_depth), charge, alpha))
 }
 
 fn u16_vec_to_rgb(data: alloc::vec::Vec<u16>) -> alloc::vec::Vec<Rgb<u16>> {

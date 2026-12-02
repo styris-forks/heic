@@ -4019,14 +4019,14 @@ fn iso21496_avif_len(d: &[u8]) -> Option<usize> {
 // ── HEVC coded units ─────────────────────────────────────────────────────
 
 /// What heic makes of one length-prefixed unit (bitstream.rs
-/// `parse_length_prefixed_ext` and `parse_nal_header`).
+/// `RawUnits::prefixed` and `nal_header`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NalShape {
-    /// A NAL unit whose header `parse_nal_header` accepts.
+    /// A NAL unit whose header `nal_header` accepts.
     Unit { typ: u8, layer: u8 },
     /// Shorter than the 2-byte NAL unit header: skipped without a word.
     Short,
-    /// `parse_nal_header` rejects the header (forbidden_zero_bit set, or
+    /// `nal_header` rejects the header (forbidden_zero_bit set, or
     /// nuh_temporal_id_plus1 = 0): skipped without a word.
     BadHeader { typ: u8 },
     /// The length runs past the data: the decode fails here.
@@ -4058,7 +4058,7 @@ fn nal_shape(nal: &[u8]) -> NalShape {
     }
 }
 
-/// bitstream.rs `parse_length_prefixed_ext`: the units it reads and where it
+/// bitstream.rs `RawUnits::prefixed`: the units it reads and where it
 /// stops (fewer bytes than a length field remain, or a length overruns).
 /// `None` when there are more than `limit` units.
 fn length_prefixed_units(
@@ -4196,7 +4196,7 @@ fn nal_disposition(
             return (
                 D::Malformed,
                 format!(
-                    "length {declared} runs past the data; heic's decode fails here (bitstream.rs parse_length_prefixed_ext)"
+                    "length {declared} runs past the data; heic's decode fails here (bitstream.rs RawUnits::prefixed)"
                 ),
             );
         }

@@ -602,7 +602,16 @@ impl SliceHeader {
         let num_entry_point_offsets =
             if pps.tiles_enabled_flag || pps.entropy_coding_sync_enabled_flag {
                 let n = reader.read_ue()?;
+                // A slice has at most one entry point for each CTB after its
+                // first (7.4.7.1), which bounds the list before it's made.
+                let ctbs = u64::from(sps.pic_width_in_ctbs()) * u64::from(sps.pic_height_in_ctbs());
+                if u64::from(n) >= ctbs {
+                    return Err(at!(HevcError::InvalidBitstream(
+                        "more entry points than the picture has CTBs"
+                    )));
+                }
                 if n > 0 {
+                    entry_point_offsets = crate::try_with_capacity(n as usize)?;
                     let offset_len_minus1 = reader.read_ue()?;
                     if offset_len_minus1 > 31 {
                         return Err(at!(HevcError::InvalidBitstream(

@@ -445,10 +445,11 @@ fn compute_tile_boundaries(
 ///
 /// H.265 6.5.1: tiles are scanned left→right, top→bottom.
 /// Within each tile, CTBs are scanned in raster order.
-fn build_tile_scan_order(col_bd: &[u32], row_bd: &[u32]) -> Vec<(u32, u32)> {
+fn build_tile_scan_order(col_bd: &[u32], row_bd: &[u32]) -> Result<Vec<(u32, u32)>> {
     let num_cols = col_bd.len() - 1;
     let num_rows = row_bd.len() - 1;
-    let mut scan = Vec::new();
+    let ctbs = (col_bd[num_cols] - col_bd[0]) as usize * (row_bd[num_rows] - row_bd[0]) as usize;
+    let mut scan = crate::try_with_capacity(ctbs)?;
 
     for tr in 0..num_rows {
         for tc in 0..num_cols {
@@ -461,7 +462,7 @@ fn build_tile_scan_order(col_bd: &[u32], row_bd: &[u32]) -> Vec<(u32, u32)> {
         }
     }
 
-    scan
+    Ok(scan)
 }
 
 /// Get the tile ID for a given CTB position.
@@ -810,7 +811,7 @@ impl<'a> SliceContext<'a> {
         // Build CTB tile-scan order: CtbAddrTsToRs[ts] gives (ctb_x, ctb_y) in raster order
         // Tile scan: tiles in raster, CTBs within each tile in raster
         let tile_scan: Vec<(u32, u32)> = if tiles {
-            build_tile_scan_order(&tile_col_bd, &tile_row_bd)
+            build_tile_scan_order(&tile_col_bd, &tile_row_bd)?
         } else {
             // No tiles: simple raster scan
             Vec::new()
@@ -863,6 +864,7 @@ impl<'a> SliceContext<'a> {
         // Entry point byte offsets (for tiles and WPP)
         let mut entry_byte_offsets = Vec::new();
         if (tiles || wpp) && !self.header.entry_point_offsets.is_empty() {
+            entry_byte_offsets = crate::try_with_capacity(self.header.entry_point_offsets.len())?;
             let mut cumulative = 0u32;
             for &offset in &self.header.entry_point_offsets {
                 // Untrusted slice-header deltas: a malformed file can sum past

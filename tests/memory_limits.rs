@@ -911,3 +911,258 @@ fn a_tile_listed_past_the_file_size_is_refused() {
         assert!(r.contains("limit"), "{r}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The budget: what a decode really allocates
+// ---------------------------------------------------------------------------
+
+/// Allocations the budget doesn't see: each one under its threshold, the
+/// container's own parse, and other crates.
+const UNCOUNTED: usize = MIB;
+
+fn irot(quarter_turns: u8) -> Vec<u8> {
+    bx(b"irot", &[quarter_turns])
+}
+
+fn auxc(urn: &str) -> Vec<u8> {
+    let mut p = urn.as_bytes().to_vec();
+    p.push(0);
+    full(b"auxC", 0, 0, &p)
+}
+
+/// `example.heic`'s frame with extra properties on the primary item.
+fn single_with(t: &Tile, extra: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut f = Heif {
+        primary: 1,
+        ..Default::default()
+    };
+    let config = f.prop(hvcc(&t.config, &t.nals()));
+    let size = f.prop(ispe(t.width, t.height));
+    let mut props = vec![config, size];
+    props.extend(extra.into_iter().map(|p| f.prop(p)));
+    let blob = f.blob(t.data.clone());
+    f.item(1, b"hvc1", vec![blob], props);
+    f.build()
+}
+
+/// `example.heic`'s frame with itself as its alpha image.
+fn with_alpha(t: &Tile) -> Vec<u8> {
+    let mut f = Heif {
+        primary: 1,
+        ..Default::default()
+    };
+    let config = f.prop(hvcc(&t.config, &t.nals()));
+    let size = f.prop(ispe(t.width, t.height));
+    let alpha = f.prop(auxc("urn:mpeg:hevc:2015:auxid:1"));
+    let blob = f.blob(t.data.clone());
+    f.item(1, b"hvc1", vec![blob], vec![config, size]);
+    let blob = f.blob(t.data.clone());
+    f.item(2, b"hvc1", vec![blob], vec![config, size, alpha]);
+    f.refs.push((*b"auxl", 2, vec![1]));
+    f.build()
+}
+
+/// Two copies of `example.heic`'s frame side by side on an overlay canvas.
+fn overlay(t: &Tile) -> Vec<u8> {
+    let mut f = Heif {
+        primary: 1,
+        ..Default::default()
+    };
+    let config = f.prop(hvcc(&t.config, &t.nals()));
+    let size = f.prop(ispe(t.width, t.height));
+    let canvas = f.prop(ispe(t.width * 2, t.height));
+    let desc = f.blob(overlay_descriptor(
+        t.width * 2,
+        t.height,
+        &[(0, 0), (t.width as i32, 0)],
+    ));
+    f.item(1, b"iovl", vec![desc], vec![canvas]);
+    for id in [2, 3] {
+        let data = f.blob(t.data.clone());
+        f.item(id, b"hvc1", vec![data], vec![config, size]);
+    }
+    f.refs.push((*b"dimg", 1, vec![2, 3]));
+    f.build()
+}
+
+/// `example.heic`'s item data with `n` empty access unit delimiters ahead of
+/// it, each 6 bytes in the file.
+fn after_delimiters(t: &Tile, n: usize) -> Vec<u8> {
+    let mut data = [0, 0, 0, 2, 35 << 1, 1].repeat(n);
+    data.extend_from_slice(&t.data);
+    data
+}
+
+/// `example.heic`'s item data with an SEI ahead of it holding `n` emulation
+/// prevention bytes, 3 bytes each in the file.
+fn after_escapes(t: &Tile, n: usize) -> Vec<u8> {
+    let mut sei = vec![39 << 1, 1];
+    sei.extend([0, 0, 3].repeat(n));
+    sei.push(0x80);
+    let mut data = (sei.len() as u32).to_be_bytes().to_vec();
+    data.extend(sei);
+    data.extend_from_slice(&t.data);
+    data
+}
+
+struct Preallocated(Vec<u8>);
+
+impl heic::RowSink for Preallocated {
+    fn demand(&mut self, _y: u32, _height: u32, min_bytes: usize) -> &mut [u8] {
+        &mut self.0[..min_bytes]
+    }
+}
+
+/// What decoding `file` through `path` returns and allocates at its peak.
+/// Buffers the caller passes in are made beforehand, as the budget doesn't
+/// count them.
+fn decode_by(path: &str, file: &[u8], limits: &Limits) -> (String, usize) {
+    let info = heic::ImageInfo::from_bytes(file).unwrap();
+    let mut buf = vec![0u8; info.width as usize * info.height as usize * 4];
+    let mut sink = Preallocated(buf.clone());
+    measure(|| match path {
+        "decode" => describe(&request(file, limits).decode()),
+        "decode_into" => describe(&request(file, limits).decode_into(&mut buf)),
+        "decode_rows" => describe(&request(file, limits).decode_rows(&mut sink)),
+        _ => describe(&decode_yuv(file, limits)),
+    })
+}
+
+const PATHS: [&str; 4] = ["decode", "decode_into", "decode_rows", "decode_yuv"];
+
+/// Every way of decoding these files, at limits from far too small to
+/// plenty, either decodes or is refused, and never allocates more than its
+/// limit. Twice what a decode needs is always enough with `parallel`.
+/// Without it a grid decodes one tile at a time, but is still budgeted for a
+/// row of them, so it can need a larger limit than it uses.
+#[test]
+fn a_decode_never_allocates_past_max_memory_bytes() {
+    let _s = serial();
+    let t = Tile::new();
+    let one = [t.data.as_slice()];
+    let half = t.data.len() / 2;
+    let two = [&t.data[..half], &t.data[half..]];
+    let hdr = include_bytes!("../testdata/apple-hdr/hdr-sample.heic").to_vec();
+    let files = [
+        ("example.heic", EXAMPLE.to_vec()),
+        ("hdr-sample.heic", hdr),
+        ("rotated", single_with(&t, vec![irot(1)])),
+        ("with alpha", with_alpha(&t)),
+        ("overlay", overlay(&t)),
+        (
+            "4x4 grid",
+            GridSpec::of(&t, &t.nals(), &one, 4, 4).build(&t),
+        ),
+        (
+            "2x2 grid in two extents",
+            GridSpec::of(&t, &t.nals(), &two, 2, 2).build(&t),
+        ),
+    ];
+    let mut unlimited = Limits::default();
+    unlimited.max_memory_bytes = None;
+    let mut failures = Vec::new();
+    for (name, file) in &files {
+        for path in PATHS {
+            let (out, needed) = decode_by(path, file, &unlimited);
+            assert_eq!(out, "Ok", "{name} through {path}");
+            for percent in [5, 20, 35, 50, 65, 80, 95, 110, 200] {
+                let limit = needed * percent / 100;
+                let (out, peak) = decode_by(path, file, &limited(limit));
+                let refused = out.contains("limit exceeded");
+                if (out != "Ok" && !refused)
+                    || peak > limit + UNCOUNTED
+                    || (percent == 200 && cfg!(feature = "parallel") && out != "Ok")
+                {
+                    failures.push(format!(
+                        "{name} through {path} needs {}, at {percent}% ({}): {out}, peak {}",
+                        mib(needed),
+                        mib(limit),
+                        mib(peak)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A 4:2:0 frame's planes and per-block maps.
+fn frame_bytes(w: u32, h: u32) -> usize {
+    let (w, h) = (w as usize, h as usize);
+    (w * h + 2 * w.div_ceil(2) * h.div_ceil(2)) * 2 + w.div_ceil(4) * h.div_ceil(4) * 2
+}
+
+/// A grid whose limit holds its output and a couple of tiles decodes, as
+/// each tile's memory is given back once it's copied out.
+#[test]
+fn a_grids_tiles_give_their_memory_back() {
+    let _s = serial();
+    let t = Tile::new();
+    let one = [t.data.as_slice()];
+    let single_tile = single(&t, &t.nals(), t.data.clone(), t.width, t.height);
+    let (_, tile) = decode_by("decode_yuv", &single_tile, &Limits::default());
+    let rows = 6;
+    let file = GridSpec::of(&t, &t.nals(), &one, rows, 1).build(&t);
+    let limit = frame_bytes(t.width, t.height * rows) * 2 + 2 * tile;
+    assert!(limit < frame_bytes(t.width, t.height * rows) * 2 + rows as usize * tile);
+    for path in PATHS {
+        let (out, peak) = decode_by(path, &file, &limited(limit));
+        assert!(
+            out == "Ok" && peak <= limit + UNCOUNTED,
+            "{rows} rows of one tile through {path} under {}: {out}, peak {}",
+            mib(limit),
+            mib(peak)
+        );
+    }
+}
+
+/// A million empty NAL units in 6 MiB of item data would take about 70 MiB
+/// to list, so they're refused before they're parsed.
+#[test]
+fn nal_units_are_held_to_limits_before_they_are_parsed() {
+    let _s = serial();
+    let t = Tile::new();
+    let data = after_delimiters(&t, 1 << 20);
+    let file = single(&t, &t.nals(), data, t.width, t.height);
+    assert_refused(
+        "a million delimiters",
+        &file,
+        &limited(32 * MIB),
+        t.width,
+        t.height,
+    );
+}
+
+/// Two million emulation prevention bytes in one NAL unit would take
+/// 16 MiB to record where they were, so they're refused before they're
+/// parsed.
+#[test]
+fn escapes_are_held_to_limits_before_they_are_parsed() {
+    let _s = serial();
+    let t = Tile::new();
+    let data = after_escapes(&t, 2 << 20);
+    let file = single(&t, &t.nals(), data, t.width, t.height);
+    assert_refused(
+        "two million escapes",
+        &file,
+        &limited(16 * MIB),
+        t.width,
+        t.height,
+    );
+}
+
+/// Size limits apply to the picture a frame is cropped to, so limits of
+/// exactly `example.heic`'s 1280x854 admit it, though its frame is coded at
+/// 1280x856.
+#[test]
+fn size_limits_apply_to_the_cropped_picture() {
+    let _s = serial();
+    let mut limits = Limits::default();
+    limits.max_width = Some(1280);
+    limits.max_height = Some(854);
+    limits.max_pixels = Some(1280 * 854);
+    for path in PATHS {
+        let (out, _) = decode_by(path, EXAMPLE, &limits);
+        assert_eq!(out, "Ok", "through {path}");
+    }
+}

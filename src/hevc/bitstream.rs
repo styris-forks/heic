@@ -210,6 +210,13 @@ pub struct NalUnit<'a> {
 ///
 /// Handles both Annex B (start codes) and length-prefixed formats.
 pub fn parse_nal_units(data: &[u8]) -> Result<Vec<NalUnit<'_>>> {
+    let (count, _) = parsed_size(units(data)?)?;
+    parse_units(units(data)?, count)
+}
+
+/// The raw NAL units of `data`, headers included, in Annex B or with 4-byte
+/// length prefixes.
+pub(crate) fn units(data: &[u8]) -> Result<RawUnits<'_>> {
     if data.is_empty() {
         return Err(at!(HevcError::InvalidBitstream("empty data")));
     }
@@ -219,32 +226,75 @@ pub fn parse_nal_units(data: &[u8]) -> Result<Vec<NalUnit<'_>>> {
         && ((data[0] == 0 && data[1] == 0 && data[2] == 1)
             || (data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1));
 
-    if is_annexb {
-        parse_annexb(data)
+    Ok(if is_annexb {
+        RawUnits::AnnexB { data, i: 0 }
     } else {
         // Assume 4-byte length prefix (most common for HEIC)
-        parse_length_prefixed(data, 4)
+        RawUnits::prefixed(data, 4)
+    })
+}
+
+/// The raw NAL units of a stream, found without parsing or copying them.
+pub(crate) enum RawUnits<'a> {
+    /// Separated by start codes.
+    AnnexB { data: &'a [u8], i: usize },
+    /// Each preceded by its length.
+    Prefixed {
+        data: &'a [u8],
+        i: usize,
+        length_size: usize,
+    },
+    /// Done, or stopped at a length that runs past the data.
+    Ended,
+}
+
+impl<'a> RawUnits<'a> {
+    pub(crate) fn prefixed(data: &'a [u8], length_size: usize) -> Self {
+        Self::Prefixed {
+            data,
+            i: 0,
+            length_size,
+        }
     }
 }
 
-/// Parse Annex B format (start codes)
-fn parse_annexb(data: &[u8]) -> Result<Vec<NalUnit<'_>>> {
-    let mut nals = Vec::new();
-    let mut i = 0;
+impl<'a> Iterator for RawUnits<'a> {
+    type Item = Result<&'a [u8]>;
 
-    while i < data.len() {
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = match self {
+            Self::AnnexB { data, i } => next_annexb(data, i).map(Ok),
+            Self::Prefixed {
+                data,
+                i,
+                length_size,
+            } => next_prefixed(data, i, *length_size),
+            Self::Ended => None,
+        };
+        if matches!(item, None | Some(Err(_))) {
+            *self = Self::Ended;
+        }
+        item
+    }
+}
+
+/// The next Annex B NAL unit at or after `i`, which is moved past it.
+fn next_annexb<'a>(data: &'a [u8], i: &mut usize) -> Option<&'a [u8]> {
+    while *i < data.len() {
+        let i_now = *i;
         // Find start code
-        if i + 3 <= data.len() && data[i] == 0 && data[i + 1] == 0 {
-            let start_code_len = if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                4
-            } else if data[i + 2] == 1 {
-                3
-            } else {
-                i += 1;
-                continue;
-            };
+        if i_now + 3 <= data.len() && data[i_now] == 0 && data[i_now + 1] == 0 {
+            let start_code_len =
+                if i_now + 4 <= data.len() && data[i_now + 2] == 0 && data[i_now + 3] == 1 {
+                    4
+                } else if data[i_now + 2] == 1 {
+                    3
+                } else {
+                    *i += 1;
+                    continue;
+                };
 
-            let nal_start = i + start_code_len;
+            let nal_start = i_now + start_code_len;
 
             // Find next start code (0x00 0x00 0x01 or 0x00 0x00 0x00 0x01) or end.
             // Use memchr to skip over non-zero bytes quickly — H.265 emulation
@@ -267,69 +317,104 @@ fn parse_annexb(data: &[u8]) -> Result<Vec<NalUnit<'_>>> {
                 search = j + 1;
             }
 
+            *i = nal_end;
             if nal_end > nal_start + 2 {
-                let raw_data = &data[nal_start..nal_end];
-                if let Ok(nal) = parse_nal_header(raw_data) {
-                    nals.push(nal);
-                }
+                return Some(&data[nal_start..nal_end]);
             }
-
-            i = nal_end;
         } else {
-            i += 1;
+            *i += 1;
         }
     }
-
-    Ok(nals)
+    None
 }
 
-/// Parse length-prefixed format
-fn parse_length_prefixed(data: &[u8], length_size: usize) -> Result<Vec<NalUnit<'_>>> {
-    parse_length_prefixed_ext(data, length_size)
-}
-
-/// Parse length-prefixed format (public version)
-pub fn parse_length_prefixed_ext(data: &[u8], length_size: usize) -> Result<Vec<NalUnit<'_>>> {
-    let mut nals = Vec::new();
-    let mut i = 0;
-
-    while i + length_size <= data.len() {
-        let nal_len = match length_size {
-            1 => data[i] as usize,
-            2 => u16::from_be_bytes([data[i], data[i + 1]]) as usize,
-            3 => {
-                ((data[i] as usize) << 16) | ((data[i + 1] as usize) << 8) | (data[i + 2] as usize)
-            }
-            4 => u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize,
-            _ => return Err(at!(HevcError::InvalidBitstream("unsupported length size"))),
-        };
-
-        i += length_size;
-
-        if i + nal_len > data.len() {
-            return Err(at!(HevcError::InvalidBitstream("NAL length exceeds data")));
-        }
-
-        let raw_data = &data[i..i + nal_len];
-        if nal_len >= 2
-            && let Ok(nal) = parse_nal_header(raw_data)
-        {
-            nals.push(nal);
-        }
-
-        i += nal_len;
+/// The next length-prefixed NAL unit at `i`, which is moved past it. A
+/// partial length at the end is ignored.
+fn next_prefixed<'a>(
+    data: &'a [u8],
+    i: &mut usize,
+    length_size: usize,
+) -> Option<Result<&'a [u8]>> {
+    let at_len = *i;
+    if at_len + length_size > data.len() {
+        return None;
     }
-
-    Ok(nals)
+    let nal_len = match length_size {
+        1 => data[at_len] as usize,
+        2 => u16::from_be_bytes([data[at_len], data[at_len + 1]]) as usize,
+        3 => {
+            ((data[at_len] as usize) << 16)
+                | ((data[at_len + 1] as usize) << 8)
+                | (data[at_len + 2] as usize)
+        }
+        4 => u32::from_be_bytes([
+            data[at_len],
+            data[at_len + 1],
+            data[at_len + 2],
+            data[at_len + 3],
+        ]) as usize,
+        _ => {
+            return Some(Err(at!(HevcError::InvalidBitstream(
+                "unsupported length size"
+            ))));
+        }
+    };
+    let start = at_len + length_size;
+    let Some(end) = start.checked_add(nal_len).filter(|&end| end <= data.len()) else {
+        return Some(Err(at!(HevcError::InvalidBitstream(
+            "NAL length exceeds data"
+        ))));
+    };
+    *i = end;
+    Some(Ok(&data[start..end]))
 }
 
 /// Parse a single NAL unit (for hvcC parameter sets)
 pub fn parse_single_nal(data: &[u8]) -> Result<NalUnit<'_>> {
-    parse_nal_header(data)
+    let header = nal_header(data)?;
+    parse_nal(data, header)
 }
 
-/// Parse NAL unit header and remove emulation prevention bytes
-fn parse_nal_header(raw_data: &[u8]) -> Result<NalUnit<'_>> {
+/// How many of `units` parse, and what parsing them allocates: a list entry
+/// for each, its payload, and where its emulation prevention bytes were.
+/// Units whose headers are invalid are skipped, as [`parse_units`] skips them.
+pub(crate) fn parsed_size<'a>(
+    units: impl Iterator<Item = Result<&'a [u8]>>,
+) -> Result<(usize, u64)> {
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for raw in units {
+        let raw = raw?;
+        if nal_header(raw).is_err() {
+            continue;
+        }
+        let escapes = escape_count(&raw[2..]);
+        count += 1;
+        bytes += (core::mem::size_of::<NalUnit<'_>>()
+            + (raw.len() - 2 - escapes)
+            + escapes * core::mem::size_of::<usize>()) as u64;
+    }
+    Ok((count, bytes))
+}
+
+/// Parses each of `units` whose header is valid, into a list with room for
+/// exactly `count`, the count [`parsed_size`] gives for them.
+pub(crate) fn parse_units<'a>(
+    units: impl Iterator<Item = Result<&'a [u8]>>,
+    count: usize,
+) -> Result<Vec<NalUnit<'a>>> {
+    let mut nals = crate::try_with_capacity(count)?;
+    for raw in units {
+        let raw = raw?;
+        if let Ok(header) = nal_header(raw) {
+            nals.push(parse_nal(raw, header)?);
+        }
+    }
+    Ok(nals)
+}
+
+/// A NAL unit's type, layer and temporal id, once its header is valid.
+fn nal_header(raw_data: &[u8]) -> Result<(NalType, u8, u8)> {
     if raw_data.len() < 2 {
         return Err(at!(HevcError::InvalidNalUnit("too short")));
     }
@@ -352,8 +437,15 @@ fn parse_nal_header(raw_data: &[u8]) -> Result<NalUnit<'_>> {
         return Err(at!(HevcError::InvalidNalUnit("temporal_id_plus1 is zero")));
     }
 
+    Ok((nal_type, nuh_layer_id, nuh_temporal_id_plus1))
+}
+
+/// A NAL unit whose header [`nal_header`] read, with its emulation
+/// prevention bytes removed.
+fn parse_nal(raw_data: &[u8], header: (NalType, u8, u8)) -> Result<NalUnit<'_>> {
+    let (nal_type, nuh_layer_id, nuh_temporal_id_plus1) = header;
     // Remove emulation prevention bytes (0x00 0x00 0x03 -> 0x00 0x00)
-    let (payload, ep_byte_positions) = remove_emulation_prevention(&raw_data[2..]);
+    let (payload, ep_byte_positions) = remove_emulation_prevention(&raw_data[2..])?;
 
     Ok(NalUnit {
         nal_type,
@@ -365,6 +457,14 @@ fn parse_nal_header(raw_data: &[u8]) -> Result<NalUnit<'_>> {
     })
 }
 
+const ESCAPE: [u8; 3] = [0, 0, 3];
+
+/// How many emulation prevention bytes `data` has. The pattern can't overlap
+/// itself, so its matches are the ones a byte-by-byte scan finds.
+fn escape_count(data: &[u8]) -> usize {
+    memchr::memmem::find_iter(data, &ESCAPE).count()
+}
+
 /// Remove emulation prevention bytes (0x03) from RBSP.
 ///
 /// Returns the RBSP and a list of EBSP byte positions (in the input `data`)
@@ -372,25 +472,19 @@ fn parse_nal_header(raw_data: &[u8]) -> Result<NalUnit<'_>> {
 /// strictly increasing. Callers that need to convert EBSP-relative offsets
 /// (such as WPP/tile entry points per H.265 spec) to RBSP-relative offsets
 /// can subtract the count of EP positions strictly less than the EBSP offset.
-fn remove_emulation_prevention(data: &[u8]) -> (Vec<u8>, Vec<usize>) {
-    let mut result = Vec::with_capacity(data.len());
-    let mut ep_positions = Vec::new();
-    let mut i = 0;
-
-    while i < data.len() {
-        if i + 2 < data.len() && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 3 {
-            // Emulation prevention byte found
-            result.push(0);
-            result.push(0);
-            ep_positions.push(i + 2); // EBSP position of the 0x03 byte
-            i += 3; // Skip the 0x03
-        } else {
-            result.push(data[i]);
-            i += 1;
-        }
+/// Both are allocated at exactly the size [`parsed_size`] counts.
+fn remove_emulation_prevention(data: &[u8]) -> Result<(Vec<u8>, Vec<usize>)> {
+    let escapes = escape_count(data);
+    let mut result = crate::try_with_capacity(data.len() - escapes)?;
+    let mut ep_positions = crate::try_with_capacity(escapes)?;
+    let mut start = 0;
+    for at in memchr::memmem::find_iter(data, &ESCAPE) {
+        result.extend_from_slice(&data[start..at + 2]);
+        ep_positions.push(at + 2); // EBSP position of the 0x03 byte
+        start = at + 3;
     }
-
-    (result, ep_positions)
+    result.extend_from_slice(&data[start..]);
+    Ok((result, ep_positions))
 }
 
 /// Bitstream reader for parsing RBSP data

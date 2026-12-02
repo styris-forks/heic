@@ -83,7 +83,14 @@ const EO_OFFSETS: [(i32, i32, i32, i32); 4] = [
 ];
 
 /// Apply SAO filter to the entire frame
-pub fn apply_sao(frame: &mut DecodedFrame, sao_map: &SaoMap, ctb_size: u32) {
+///
+/// The planes it copies to read from are charged to `budget` first.
+pub fn apply_sao(
+    frame: &mut DecodedFrame,
+    sao_map: &SaoMap,
+    ctb_size: u32,
+    budget: &crate::budget::Budget,
+) -> super::Result<()> {
     let width = frame.width;
     let height = frame.height;
     let bit_depth = frame.bit_depth;
@@ -108,21 +115,21 @@ pub fn apply_sao(frame: &mut DecodedFrame, sao_map: &SaoMap, ctb_size: u32) {
         }
     }
 
-    let orig_y = if need_y_clone {
-        frame.y_plane.clone()
-    } else {
-        Vec::new()
+    let copied = |needed: bool, plane: &[u16]| if needed { plane.len() } else { 0 };
+    let samples = copied(need_y_clone, &frame.y_plane)
+        + copied(need_cb_clone, &frame.cb_plane)
+        + copied(need_cr_clone, &frame.cr_plane);
+    let _copies = budget.charge(samples as u64 * 2)?;
+    let copy = |needed: bool, plane: &[u16]| -> super::Result<Vec<u16>> {
+        let mut copy = crate::try_with_capacity(copied(needed, plane))?;
+        if needed {
+            copy.extend_from_slice(plane);
+        }
+        Ok(copy)
     };
-    let orig_cb = if need_cb_clone {
-        frame.cb_plane.clone()
-    } else {
-        Vec::new()
-    };
-    let orig_cr = if need_cr_clone {
-        frame.cr_plane.clone()
-    } else {
-        Vec::new()
-    };
+    let orig_y = copy(need_y_clone, &frame.y_plane)?;
+    let orig_cb = copy(need_cb_clone, &frame.cb_plane)?;
+    let orig_cr = copy(need_cr_clone, &frame.cr_plane)?;
 
     let y_stride = frame.y_stride();
     let c_stride = frame.c_stride();
@@ -258,6 +265,7 @@ pub fn apply_sao(frame: &mut DecodedFrame, sao_map: &SaoMap, ctb_size: u32) {
             }
         }
     }
+    Ok(())
 }
 
 /// Apply SAO edge offset to a single pixel with bounds checking

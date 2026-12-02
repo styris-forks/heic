@@ -189,6 +189,21 @@ pub(crate) fn alloc_hevc_zeroed<T: bytemuck::Zeroable>(
     })
 }
 
+/// An empty `Vec` with room for exactly `len`, which fails rather than
+/// aborting when `fallible-alloc` is on, like [`try_vec!`].
+pub(crate) fn try_with_capacity<T>(
+    len: usize,
+) -> core::result::Result<alloc::vec::Vec<T>, error::HevcError> {
+    let mut v = alloc::vec::Vec::new();
+    if cfg!(feature = "fallible-alloc") {
+        v.try_reserve_exact(len)
+            .map_err(|_| error::HevcError::AllocationFailed)?;
+    } else {
+        v.reserve_exact(len);
+    }
+    Ok(v)
+}
+
 /// Fallible vec allocation — called by `try_vec!` when `fallible-alloc` is enabled.
 #[cfg(feature = "fallible-alloc")]
 #[inline]
@@ -206,6 +221,7 @@ pub(crate) fn alloc_vec_fallible<T: Clone>(
 mod alloc_util;
 mod auxiliary;
 mod backend;
+mod budget;
 mod decode;
 mod error;
 #[doc(hidden)]
@@ -354,9 +370,14 @@ pub struct Limits {
     pub max_height: Option<u64>,
     /// Maximum total pixel count (width * height)
     pub max_pixels: Option<u64>,
-    /// Maximum memory usage in bytes: what a decode holds at its peak, its
-    /// frames, per-block maps and output, not counting a buffer the caller
-    /// passes in
+    /// Maximum memory usage in bytes: the most a decode may have allocated at
+    /// once, from its parsed bitstream and per-block maps to its frames and
+    /// output, not counting a buffer the caller passes in.
+    ///
+    /// Each allocation of 64 KiB or more is counted before it's made, and
+    /// one that would go over is refused with [`HeicError::LimitExceeded`]
+    /// rather than made. Smaller allocations, the container's own parse and
+    /// other crates' allocations aren't counted, so leave some slack.
     pub max_memory_bytes: Option<u64>,
     /// Per-site allocation-fallibility preference, applied at the untrusted
     /// decode allocation sites (full-image planes, concatenated payloads).
@@ -368,6 +389,9 @@ pub struct Limits {
     /// (big untrusted buffers fallible, small bounded scratch infallible). See
     /// [`crate::alloc_util`].
     pub(crate) alloc_pref: crate::alloc_util::AllocPreference,
+    /// The decode's memory budget, shared by everything it decodes. Empty in
+    /// the caller's `Limits`, and made for each decode by [`Limits::metered`].
+    pub(crate) budget: crate::budget::Budget,
 }
 
 impl Default for Limits {
@@ -412,7 +436,19 @@ impl Limits {
             max_pixels: Some(268_435_456),
             max_memory_bytes: Some(1_073_741_824),
             alloc_pref: crate::alloc_util::AllocPreference::CodecDefault,
+            budget: crate::budget::Budget::NONE,
         }
+    }
+
+    /// These limits with a memory budget of their own for one decode, or
+    /// unchanged if they already have one, so a decode that starts another
+    /// keeps a single budget.
+    pub(crate) fn metered(&self) -> Self {
+        let mut limits = self.clone();
+        if !limits.budget.is_counted() {
+            limits.budget = crate::budget::Budget::new(self.max_memory_bytes);
+        }
+        limits
     }
 
     /// Check that dimensions are within limits.
@@ -483,6 +519,14 @@ pub trait RowSink {
     /// `min_bytes` is the minimum buffer size needed. The returned slice
     /// must be at least `min_bytes` bytes long.
     fn demand(&mut self, y: u32, height: u32, min_bytes: usize) -> &mut [u8];
+
+    /// [`demand`](Self::demand), or an error when the buffer can't be made.
+    /// The decoder calls this, so a sink of heic's own can refuse a buffer
+    /// that would go over the decode's memory limit.
+    #[doc(hidden)]
+    fn try_demand(&mut self, y: u32, height: u32, min_bytes: usize) -> Result<&mut [u8]> {
+        Ok(self.demand(y, height, min_bytes))
+    }
 }
 
 /// Decoded image output
@@ -1112,7 +1156,15 @@ impl DecoderConfig {
     ///
     /// Returns an error if the data is not valid HEIC/HEIF format.
     pub fn decode_to_frame(&self, data: &[u8]) -> Result<hevc::DecodedFrame> {
-        decode::decode_to_frame(data, None, &Unstoppable, None, self.backends(), true)
+        decode::decode_to_frame(
+            data,
+            &decode::DEFAULT_LIMITS.metered(),
+            &Unstoppable,
+            None,
+            self.backends(),
+            true,
+        )
+        .map(budget::Metered::into_inner)
     }
 
     /// Estimate the peak memory usage for decoding an image of given dimensions.
@@ -1189,7 +1241,8 @@ impl DecoderConfig {
     ///
     /// Returns an error if the file has no gain map or decoding fails.
     pub fn decode_gain_map(&self, data: &[u8]) -> Result<HdrGainMap> {
-        decode::decode_gain_map(data, self.backends())
+        decode::decode_gain_map(data, &decode::DEFAULT_LIMITS.metered(), self.backends())
+            .map(budget::Metered::into_inner)
     }
 
     /// Extract raw EXIF (TIFF) data from a HEIC file.
@@ -1314,7 +1367,7 @@ impl DecoderConfig {
     /// Returns an error if the file has no depth map, the depth item
     /// cannot be located, or HEVC decoding fails.
     pub fn decode_depth(&self, data: &[u8]) -> Result<DepthMap> {
-        decode::decode_depth(data, self.backends())
+        decode::decode_depth(data, &decode::DEFAULT_LIMITS.metered(), self.backends())
     }
 
     /// Decode a specific auxiliary image by item ID.
@@ -1457,33 +1510,40 @@ impl<'a> DecodeRequest<'a> {
     /// Returns an error if the data is invalid, a limit is exceeded,
     /// or the operation is cancelled.
     pub fn decode(self) -> Result<DecodeOutput> {
-        let stop: &dyn Stop = self.stop.unwrap_or(&Unstoppable);
-        let frame = decode::decode_to_frame(
+        let limits = self.metered_limits();
+        self.decode_under(&limits).map(budget::Metered::into_inner)
+    }
+
+    /// [`Self::decode`] under `limits`, which carry a budget, with the
+    /// output's charge for whoever goes on holding it.
+    pub(crate) fn decode_under(self, limits: &Limits) -> Result<budget::Metered<DecodeOutput>> {
+        let frame = self.frame(limits)?;
+        self.check_output(limits, &frame)?;
+        let (data, charge) = decode::to_layout(&frame, self.layout, limits)?.into_parts();
+        let output = DecodeOutput {
+            data,
+            width: frame.cropped_width(),
+            height: frame.cropped_height(),
+            layout: self.layout,
+        };
+        Ok(budget::Metered::new(output, charge))
+    }
+
+    /// This request's limits, with a budget for its decode.
+    fn metered_limits(&self) -> Limits {
+        self.limits.unwrap_or(&decode::DEFAULT_LIMITS).metered()
+    }
+
+    /// Decodes the frame under `limits`, which carry a budget.
+    pub(crate) fn frame(&self, limits: &Limits) -> Result<decode::Frame> {
+        decode::decode_to_frame(
             self.data,
-            self.limits,
-            stop,
+            limits,
+            self.stop.unwrap_or(&Unstoppable),
             self.max_threads,
             self._config.backends(),
             self.apply_orientation,
-        )?;
-
-        let width = frame.cropped_width();
-        let height = frame.cropped_height();
-        self.check_output(&frame)?;
-
-        let data = match self.layout {
-            PixelLayout::Rgb8 => frame.to_rgb().map_err(crate::error::at_core)?,
-            PixelLayout::Rgba8 => frame.to_rgba().map_err(crate::error::at_core)?,
-            PixelLayout::Bgr8 => frame.to_bgr().map_err(crate::error::at_core)?,
-            PixelLayout::Bgra8 => frame.to_bgra().map_err(crate::error::at_core)?,
-        };
-
-        Ok(DecodeOutput {
-            data,
-            width,
-            height,
-            layout: self.layout,
-        })
+        )
     }
 
     /// Decode directly into a pre-allocated buffer.
@@ -1502,13 +1562,13 @@ impl<'a> DecodeRequest<'a> {
     /// Returns [`HeicError::BufferTooSmall`] if the output buffer is too small,
     /// or other errors if decoding fails.
     pub fn decode_into(self, output: &mut [u8]) -> Result<(u32, u32)> {
-        let stop: &dyn Stop = self.stop.unwrap_or(&Unstoppable);
+        let limits = self.metered_limits();
 
         // Try streaming path for eligible grid images (no full-frame YCbCr allocation)
         if let Some(result) = decode::try_decode_grid_streaming(
             self.data,
-            self.limits,
-            stop,
+            &limits,
+            self.stop.unwrap_or(&Unstoppable),
             self.layout,
             output,
             self.max_threads,
@@ -1518,14 +1578,7 @@ impl<'a> DecodeRequest<'a> {
         }
 
         // Fallback: full-frame decode then color convert
-        let frame = decode::decode_to_frame(
-            self.data,
-            self.limits,
-            stop,
-            self.max_threads,
-            self._config.backends(),
-            self.apply_orientation,
-        )?;
+        let frame = self.frame(&limits)?;
 
         let width = frame.cropped_width();
         let height = frame.cropped_height();
@@ -1582,13 +1635,13 @@ impl<'a> DecodeRequest<'a> {
     /// Returns an error if decoding fails, limits are exceeded,
     /// or the operation is cancelled.
     pub fn decode_rows(self, sink: &mut dyn RowSink) -> Result<(u32, u32)> {
-        let stop: &dyn Stop = self.stop.unwrap_or(&Unstoppable);
+        let limits = self.metered_limits();
 
         // Try streaming path for eligible grid images
         if let Some(result) = decode::try_decode_grid_to_sink(
             self.data,
-            self.limits,
-            stop,
+            &limits,
+            self.stop.unwrap_or(&Unstoppable),
             self.layout,
             sink,
             self.max_threads,
@@ -1598,30 +1651,17 @@ impl<'a> DecodeRequest<'a> {
         }
 
         // Fallback: full-frame decode then write to sink as one strip
-        let frame = decode::decode_to_frame(
-            self.data,
-            self.limits,
-            stop,
-            self.max_threads,
-            self._config.backends(),
-            self.apply_orientation,
-        )?;
+        let frame = self.frame(&limits)?;
 
         let width = frame.cropped_width();
         let height = frame.cropped_height();
-        self.check_output(&frame)?;
-
-        let data = match self.layout {
-            PixelLayout::Rgb8 => frame.to_rgb().map_err(crate::error::at_core)?,
-            PixelLayout::Rgba8 => frame.to_rgba().map_err(crate::error::at_core)?,
-            PixelLayout::Bgr8 => frame.to_bgr().map_err(crate::error::at_core)?,
-            PixelLayout::Bgra8 => frame.to_bgra().map_err(crate::error::at_core)?,
-        };
+        self.check_output(&limits, &frame)?;
+        let data = decode::to_layout(&frame, self.layout, &limits)?;
 
         let bpp = self.layout.bytes_per_pixel();
         let row_bytes = width as usize * bpp;
         let min_bytes = row_bytes * height as usize;
-        let buf = sink.demand(0, height, min_bytes);
+        let buf = sink.try_demand(0, height, min_bytes)?;
         buf[..data.len()].copy_from_slice(&data);
 
         Ok((width, height))
@@ -1629,8 +1669,7 @@ impl<'a> DecodeRequest<'a> {
 
     /// Checks the output this request makes from `frame` against its limits,
     /// with the frame still held while the output is made.
-    fn check_output(&self, frame: &hevc::DecodedFrame) -> Result<()> {
-        let limits = self.limits.unwrap_or(&decode::DEFAULT_LIMITS);
+    fn check_output(&self, limits: &Limits, frame: &hevc::DecodedFrame) -> Result<()> {
         limits.check_dimensions(frame.cropped_width(), frame.cropped_height())?;
         decode::check_output(limits, frame, self.layout.bytes_per_pixel() as u64)
     }
@@ -1645,15 +1684,8 @@ impl<'a> DecodeRequest<'a> {
     /// Returns an error if decoding fails, limits are exceeded,
     /// or the operation is cancelled.
     pub fn decode_yuv(self) -> Result<hevc::DecodedFrame> {
-        let stop: &dyn Stop = self.stop.unwrap_or(&Unstoppable);
-        decode::decode_to_frame(
-            self.data,
-            self.limits,
-            stop,
-            self.max_threads,
-            self._config.backends(),
-            self.apply_orientation,
-        )
+        self.frame(&self.metered_limits())
+            .map(budget::Metered::into_inner)
     }
 }
 
@@ -1761,6 +1793,7 @@ mod limits_default_tests {
             max_pixels: None,
             max_memory_bytes: None,
             alloc_pref: crate::alloc_util::AllocPreference::CodecDefault,
+            budget: crate::budget::Budget::NONE,
         };
         assert!(none.check_dimensions(20_000, 20_000).is_ok());
         assert!(none.check_memory(8 * 1024 * 1024 * 1024).is_ok());

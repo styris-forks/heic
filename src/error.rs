@@ -186,6 +186,7 @@ impl From<HevcError> for HeicError {
             // can distinguish it from a real decode failure without
             // unwrapping the nested HevcError.
             HevcError::Cancelled(reason) => Self::Cancelled(reason),
+            HevcError::LimitExceeded(msg) => Self::LimitExceeded(msg),
             other => Self::HevcDecode(other),
         }
     }
@@ -219,6 +220,28 @@ impl From<TryReserveError> for HeicError {
 /// `core/src/ops/function.rs`, not at the caller.
 pub(crate) fn hevc_at(e: At<HevcError>) -> At<HeicError> {
     e.map_error(HeicError::from)
+}
+
+const OVER_BUDGET: &str = "decoding would allocate more than max_memory_bytes";
+
+impl From<crate::budget::Exceeded> for HevcError {
+    fn from(_: crate::budget::Exceeded) -> Self {
+        Self::LimitExceeded(OVER_BUDGET)
+    }
+}
+
+impl From<crate::budget::Exceeded> for At<HevcError> {
+    #[track_caller]
+    fn from(_: crate::budget::Exceeded) -> Self {
+        at!(HevcError::LimitExceeded(OVER_BUDGET))
+    }
+}
+
+impl From<crate::budget::Exceeded> for At<HeicError> {
+    #[track_caller]
+    fn from(_: crate::budget::Exceeded) -> Self {
+        at!(HeicError::LimitExceeded(OVER_BUDGET))
+    }
 }
 
 // Two-hop conversion for ? operator: HevcError → At<HeicError>
@@ -335,6 +358,10 @@ pub enum HevcError {
     AllocationFailed,
     /// Dimension overflow (width * height exceeds limits)
     DimensionOverflow,
+    /// Decoding would allocate more than the decode's
+    /// [`Limits::max_memory_bytes`](crate::Limits::max_memory_bytes) allows.
+    /// Becomes [`HeicError::LimitExceeded`] when converted.
+    LimitExceeded(&'static str),
     /// Decode was cancelled by an [`enough::Stop`] token.
     Cancelled(enough::StopReason),
     /// An error surfaced from `heic_core::error::HevcError` that this
@@ -366,6 +393,7 @@ impl fmt::Display for HevcError {
             Self::DecodingError(msg) => write!(f, "decoding error: {msg}"),
             Self::AllocationFailed => write!(f, "memory allocation failed"),
             Self::DimensionOverflow => write!(f, "frame dimensions overflow"),
+            Self::LimitExceeded(msg) => write!(f, "limit exceeded: {msg}"),
             Self::Cancelled(reason) => write!(f, "HEVC decode cancelled: {reason:?}"),
             Self::CoreUnclassified(msg) => write!(f, "unclassified heic-core error: {msg}"),
         }
@@ -559,6 +587,9 @@ impl zencodec::CategorizedError for HevcError {
             Self::DimensionOverflow => {
                 C::Resource(zencodec::ResourceError::Limits(zencodec::LimitKind::Pixels))
             }
+            Self::LimitExceeded(_) => {
+                C::Resource(zencodec::ResourceError::Limits(zencodec::LimitKind::Memory))
+            }
             // Cooperative cancellation — delegate.
             Self::Cancelled(r) => r.category(),
             // A heic-core error this crate doesn't recognize yet — honest
@@ -687,6 +718,7 @@ mod error_tests {
             HevcError::DecodingError("d"),
             HevcError::AllocationFailed,
             HevcError::DimensionOverflow,
+            HevcError::LimitExceeded("l"),
             HevcError::Cancelled(enough::StopReason::Cancelled),
             HevcError::CoreUnclassified("future core error".to_string()),
         ];

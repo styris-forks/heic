@@ -28,6 +28,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ### Added
 
+- `max_memory_bytes` is enforced as a budget on what a decode really allocates, not only checked against estimates. Each decode request gets one budget, shared by every thread and nested item it decodes, and every allocation of 64 KiB or more is charged to it before it's made: the parsed NAL units and their escape positions, frames, per-slice maps, SAO copies, rotations, alpha, grid tile data, grid outputs, overlay canvases, AV1 and uncompressed buffers, outputs, and the zencodec adapter's strips, 16-bit outputs, gain maps and depth maps. Each charge is given back when what it pays for is dropped. Going over is `LimitExceeded`, never an allocation made anyway, and with `fallible-alloc` every charged allocation fails rather than aborts. A million empty NAL units in 6 MiB of item data no longer allocate 216 MiB under a 32 MiB limit. NAL parsing sizes its lists exactly before making them, a slice with more entry points than its picture has CTBs is refused, and size limits apply to the picture a frame is cropped to rather than its coded size. Tests: `tests/memory_limits.rs`, `a_decode_holds_only_its_frame_once_it_returns`.
+
 - `image` feature: `register_decoding_hook()` registers HEIC/HEIF decoding with the `image` crate's hook system (`image::open` by extension; `load_from_memory` for files whose major brand is an HEVC brand). Contributed by SimonIT (#5). Test: `image_hook_pixels_match_direct_decode`.
 
 ### Fixed (colour)

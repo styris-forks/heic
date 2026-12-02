@@ -19,6 +19,19 @@ fn zeroed_vec<T: bytemuck::Zeroable>(len: usize) -> Result<Vec<T>> {
     })
 }
 
+/// An empty `Vec` with room for `len`, which fails rather than aborting when
+/// `fallible-alloc` is on.
+fn with_capacity<T>(len: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    if cfg!(feature = "fallible-alloc") {
+        v.try_reserve_exact(len)
+            .map_err(|_| HevcError::AllocationFailed)?;
+    } else {
+        v.reserve_exact(len);
+    }
+    Ok(v)
+}
+
 /// Sentinel value for uninitialized pixels.
 ///
 /// The pure-Rust decoder uses this during decoding to distinguish decoded
@@ -519,7 +532,7 @@ impl DecodedFrame {
     /// Returns `cropped_width * cropped_height * 4` bytes in B, G, R, A order.
     /// Uses real alpha from [`alpha_plane`](Self::alpha_plane) if present, otherwise 255.
     pub fn to_bgra(&self) -> Result<Vec<u8>> {
-        let mut bgra = Vec::with_capacity(self.total_cropped_bytes(4));
+        let mut bgra = with_capacity(self.total_cropped_bytes(4))?;
         let shift = self.bit_depth - 8;
 
         let y_start = self.crop_top;
@@ -563,7 +576,7 @@ impl DecodedFrame {
     ///
     /// Returns `cropped_width * cropped_height * 3` bytes in B, G, R order.
     pub fn to_bgr(&self) -> Result<Vec<u8>> {
-        let mut bgr = Vec::with_capacity(self.total_cropped_bytes(3));
+        let mut bgr = with_capacity(self.total_cropped_bytes(3))?;
         let shift = self.bit_depth - 8;
 
         let y_start = self.crop_top;
@@ -761,7 +774,7 @@ impl DecodedFrame {
     /// Returns `cropped_width * cropped_height * 4` bytes in R, G, B, A order.
     /// Uses real alpha from [`alpha_plane`](Self::alpha_plane) if present, otherwise 255.
     pub fn to_rgba(&self) -> Result<Vec<u8>> {
-        let mut rgba = Vec::with_capacity(self.total_cropped_bytes(4));
+        let mut rgba = with_capacity(self.total_cropped_bytes(4))?;
         let shift = self.bit_depth - 8;
 
         // Iterate over cropped region
@@ -1014,7 +1027,7 @@ impl DecodedFrame {
     /// from [`alpha_plane`](Self::alpha_plane) (or max value if absent).
     pub fn to_rgba16(&self) -> Result<Vec<u16>> {
         let total_elems = self.total_cropped_bytes(4); // pixels * 4 channels
-        let mut rgba = Vec::with_capacity(total_elems);
+        let mut rgba = with_capacity(total_elems)?;
 
         let y_start = self.crop_top;
         let y_end = self.height.saturating_sub(self.crop_bottom);

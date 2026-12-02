@@ -30,6 +30,7 @@ pub use picture::DecodedFrame;
 #[cfg(feature = "std")]
 pub use deblock::enable_deblock_trace;
 
+use crate::budget::{Budget, Metered};
 use crate::error::HevcError;
 use crate::heif::HevcDecoderConfig;
 use alloc::vec::Vec;
@@ -81,78 +82,102 @@ pub fn decode_with_config_stop(
     if stop.should_stop() {
         return Err(at!(HevcError::Cancelled(enough::StopReason::Cancelled)));
     }
-    decode_nal_units(&config_nal_units(config, image_data)?, stop)
+    let (count, _) = bitstream::parsed_size(config_units(config, image_data))?;
+    let nal_units = bitstream::parse_units(config_units(config, image_data), count)?;
+    decode_nal_units(&nal_units, stop)
 }
 
 /// Same as [`decode_with_config_stop`], but the picture is held to `limits`
-/// at its coded size before anything is allocated for it.
+/// at its coded size, and everything decoding it allocates is charged to
+/// their budget before it's allocated.
 pub(crate) fn decode_with_config_limited(
     config: &HevcDecoderConfig,
     image_data: &[u8],
     stop: &dyn enough::Stop,
     limits: &crate::Limits,
-) -> crate::Result<DecodedFrame> {
+) -> crate::Result<Metered<DecodedFrame>> {
     crate::error::check_stop(stop)?;
-    let nal_units = config_nal_units(config, image_data).map_err(crate::error::hevc_at)?;
-    decode_nal_units_limited(&nal_units, stop, limits)
+    let (count, bytes) =
+        bitstream::parsed_size(config_units(config, image_data)).map_err(crate::error::hevc_at)?;
+    decode_units_limited(config_units(config, image_data), count, bytes, stop, limits)
 }
 
 /// Same as [`decode`] for an Annex B or length-prefixed stream, held to
 /// `limits` like [`decode_with_config_limited`].
-pub(crate) fn decode_limited(data: &[u8], limits: &crate::Limits) -> crate::Result<DecodedFrame> {
-    let nal_units = bitstream::parse_nal_units(data).map_err(crate::error::hevc_at)?;
-    decode_nal_units_limited(&nal_units, &enough::Unstoppable, limits)
+pub(crate) fn decode_limited(
+    data: &[u8],
+    limits: &crate::Limits,
+) -> crate::Result<Metered<DecodedFrame>> {
+    let units = || bitstream::units(data).map_err(crate::error::hevc_at);
+    let (count, bytes) = bitstream::parsed_size(units()?).map_err(crate::error::hevc_at)?;
+    decode_units_limited(units()?, count, bytes, &enough::Unstoppable, limits)
 }
 
-fn decode_nal_units_limited(
-    nal_units: &[bitstream::NalUnit<'_>],
+/// Parses and decodes `units`, `count` of which parse into `parsed_bytes`.
+fn decode_units_limited<'a>(
+    units: impl Iterator<Item = Result<&'a [u8]>>,
+    count: usize,
+    parsed_bytes: u64,
     stop: &dyn enough::Stop,
     limits: &crate::Limits,
-) -> crate::Result<DecodedFrame> {
-    let (sps, pps) = parameter_sets(nal_units).map_err(crate::error::hevc_at)?;
-    limits.check_dimensions(
-        sps.pic_width_in_luma_samples,
-        sps.pic_height_in_luma_samples,
-    )?;
-    // The NAL units are unescaped copies of the item's data, held throughout.
-    let nal_bytes: usize = nal_units
+) -> crate::Result<Metered<DecodedFrame>> {
+    let _parsed = limits.budget.charge(parsed_bytes)?;
+    let nal_units = bitstream::parse_units(units, count).map_err(crate::error::hevc_at)?;
+    let (sps, pps) = parameter_sets(&nal_units).map_err(crate::error::hevc_at)?;
+    // The size limits apply to the picture the decode gives back. Its
+    // padded, coded size is what the memory checks and charges are for.
+    let (width, height) = get_cropped_dimensions(&sps);
+    limits.check_dimensions(width, height)?;
+    let escapes = nal_units
         .iter()
-        .map(|n| n.payload.len() + n.ep_byte_positions.len() * core::mem::size_of::<usize>())
-        .sum();
-    limits.check_memory(decode_bytes(&sps).saturating_add(nal_bytes as u64))?;
-    decode_picture(nal_units, &sps, &pps, stop).map_err(crate::error::hevc_at)
+        .map(|n| n.ep_byte_positions.len())
+        .max()
+        .unwrap_or(0);
+    limits.check_memory(
+        decode_bytes(&sps, &pps)
+            .saturating_add(escapes as u64 * 4)
+            .saturating_add(parsed_bytes),
+    )?;
+    decode_picture(&nal_units, &sps, &pps, stop, &limits.budget).map_err(crate::error::hevc_at)
 }
 
-/// The hvcC's parameter sets followed by the item's own NAL units.
-fn config_nal_units<'a>(
+/// What parsing the hvcC's NAL units and the item's allocates.
+#[cfg(test)]
+pub(crate) fn config_parsed_bytes(config: &HevcDecoderConfig, image_data: &[u8]) -> u64 {
+    bitstream::parsed_size(config_units(config, image_data))
+        .unwrap()
+        .1
+}
+
+/// The hvcC's parameter sets followed by the item's own NAL units, found
+/// but not yet parsed.
+fn config_units<'a>(
     config: &'a HevcDecoderConfig,
     image_data: &'a [u8],
-) -> Result<Vec<bitstream::NalUnit<'a>>> {
-    let mut nal_units: Vec<_> = config
-        .nal_units
-        .iter()
-        .filter_map(|nal_data| bitstream::parse_single_nal(nal_data).ok())
-        .collect();
+) -> impl Iterator<Item = Result<&'a [u8]>> {
     let length_size = config.length_size_minus_one as usize + 1;
-    nal_units.append(&mut bitstream::parse_length_prefixed_ext(
-        image_data,
-        length_size,
-    )?);
-    Ok(nal_units)
-}
-
-/// What decoding a picture coded with this hvcC allocates at its peak, from
-/// its last SPS, or `None` when it has none that parses. The item's own data
-/// can carry a later SPS, which the decode itself checks.
-pub(crate) fn config_decode_bytes(config: &HevcDecoderConfig) -> Option<u64> {
     config
         .nal_units
         .iter()
-        .rev()
-        .filter_map(|nal_data| bitstream::parse_single_nal(nal_data).ok())
-        .filter(|nal| nal.nal_type == bitstream::NalType::SpsNut)
-        .find_map(|nal| params::parse_sps(&nal.payload).ok())
-        .map(|sps| decode_bytes(&sps))
+        .map(|nal_data| Ok(nal_data.as_slice()))
+        .chain(bitstream::RawUnits::prefixed(image_data, length_size))
+}
+
+/// What decoding a picture coded with this hvcC allocates at its peak, from
+/// its last SPS and PPS, or `None` when it has none that parse. The item's
+/// own data can carry later ones, which the decode itself checks.
+pub(crate) fn config_decode_bytes(config: &HevcDecoderConfig) -> Option<u64> {
+    let last = |nal_type| {
+        config
+            .nal_units
+            .iter()
+            .rev()
+            .filter_map(|nal_data| bitstream::parse_single_nal(nal_data).ok())
+            .find(|nal| nal.nal_type == nal_type)
+    };
+    let sps = params::parse_sps(&last(bitstream::NalType::SpsNut)?.payload).ok()?;
+    let pps = params::parse_pps(&last(bitstream::NalType::PpsNut)?.payload).ok()?;
+    Some(decode_bytes(&sps, &pps))
 }
 
 /// What [`DecodedFrame::with_params`] allocates for a frame of this size: its
@@ -168,18 +193,39 @@ pub(crate) fn frame_bytes(width: u32, height: u32, chroma_format: u8) -> u64 {
     (w * h + 2 * chroma) * 2 + w.div_ceil(4) * h.div_ceil(4) * 2
 }
 
-/// What decoding one picture with this SPS allocates at its peak: the frame,
-/// the maps each slice keeps for the whole picture, and the copy of the
-/// planes SAO reads from while it filters them.
-fn decode_bytes(sps: &params::Sps) -> u64 {
+/// What decoding one picture with these parameter sets allocates at its
+/// peak, besides its NAL units and their escape positions: the frame, what
+/// a slice holds while it decodes, and the copy of the planes SAO reads from
+/// while it filters them.
+fn decode_bytes(sps: &params::Sps, pps: &params::Pps) -> u64 {
     let (width, height) = (
+        u64::from(sps.pic_width_in_luma_samples),
+        u64::from(sps.pic_height_in_luma_samples),
+    );
+    let frame = frame_bytes(
         sps.pic_width_in_luma_samples,
         sps.pic_height_in_luma_samples,
+        sps.chroma_format_idc,
     );
-    let frame = frame_bytes(width, height, sps.chroma_format_idc);
+    let sao_copy = if sps.sample_adaptive_offset_enabled_flag {
+        frame - width.div_ceil(4) * height.div_ceil(4) * 2
+    } else {
+        0
+    };
+    frame + slice_bytes(sps, pps) + sao_copy
+}
+
+/// What a slice holds while it decodes, besides its escape positions: maps
+/// of the whole picture at block granularity, and with tiles or wavefronts,
+/// a list or two with an entry for each CTB.
+fn slice_bytes(sps: &params::Sps, pps: &params::Pps) -> u64 {
+    let (width, height) = (
+        u64::from(sps.pic_width_in_luma_samples),
+        u64::from(sps.pic_height_in_luma_samples),
+    );
     let blocks = |log2_size: u8| {
         let size = 1u64 << log2_size;
-        u64::from(width).div_ceil(size) * u64::from(height).div_ceil(size)
+        width.div_ceil(size) * height.div_ceil(size)
     };
     let min_cb = sps.log2_min_cb_size();
     let per_pu =
@@ -190,12 +236,15 @@ fn decode_bytes(sps: &params::Sps) -> u64 {
         + blocks(sps.log2_min_tb_size())
         + blocks(2)
         + ctbs * core::mem::size_of::<sao::SaoInfo>() as u64;
-    let sao_copy = if sps.sample_adaptive_offset_enabled_flag {
-        frame - u64::from(width).div_ceil(4) * u64::from(height).div_ceil(4) * 2
+    // The tile scan and its inverse, and the entry points with their byte
+    // offsets, which are at most one for each CTB.
+    let tile_scan = if pps.tiles_enabled_flag { ctbs * 12 } else { 0 };
+    let entry_points = if pps.tiles_enabled_flag || pps.entropy_coding_sync_enabled_flag {
+        ctbs * 8
     } else {
         0
     };
-    frame + maps + sao_copy
+    maps + tile_scan + entry_points
 }
 
 /// Get image info from HEIC config
@@ -222,7 +271,7 @@ fn decode_nal_units(
     stop: &dyn enough::Stop,
 ) -> Result<DecodedFrame> {
     let (sps, pps) = parameter_sets(nal_units)?;
-    decode_picture(nal_units, &sps, &pps, stop)
+    decode_picture(nal_units, &sps, &pps, stop, &Budget::NONE).map(Metered::into_inner)
 }
 
 /// The last SPS and PPS among `nal_units`, once the SPS's size is one a
@@ -274,8 +323,14 @@ fn decode_picture(
     sps: &params::Sps,
     pps: &params::Pps,
     stop: &dyn enough::Stop,
-) -> Result<DecodedFrame> {
+    budget: &Budget,
+) -> Result<Metered<DecodedFrame>> {
     // Create frame buffer with actual bit depth and chroma format from SPS
+    let charge = budget.charge(frame_bytes(
+        sps.pic_width_in_luma_samples,
+        sps.pic_height_in_luma_samples,
+        sps.chroma_format_idc,
+    ))?;
     let mut frame = DecodedFrame::with_params(
         sps.pic_width_in_luma_samples,
         sps.pic_height_in_luma_samples,
@@ -313,7 +368,7 @@ fn decode_picture(
     // Decode slice data (base layer only — skip enhancement layer NALs in L-HEVC streams)
     for nal in nal_units {
         if nal.nal_type.is_slice() && nal.nuh_layer_id == 0 {
-            decode_slice(nal, sps, pps, &mut frame, stop)?;
+            decode_slice(nal, sps, pps, &mut frame, stop, budget)?;
         }
     }
 
@@ -338,7 +393,7 @@ fn decode_picture(
         )));
     }
 
-    Ok(frame)
+    Ok(Metered::new(frame, charge))
 }
 
 /// Get image info without full decoding
@@ -369,7 +424,7 @@ pub fn get_info(data: &[u8]) -> Result<ImageInfo> {
 fn compute_ep_positions_in_slice_data(
     payload_ep_positions: &[usize],
     data_offset_rbsp: usize,
-) -> alloc::vec::Vec<u32> {
+) -> Result<alloc::vec::Vec<u32>> {
     // For each EP byte at EBSP position e_i (0-indexed by i), the RBSP
     // position the byte WOULD have occupied if not stripped is e_i - i. An
     // EP byte belongs to the slice header iff that position is below
@@ -380,7 +435,7 @@ fn compute_ep_positions_in_slice_data(
     //
     // EP positions are spaced at least 3 bytes apart (the 0x00 0x00 0x03
     // pattern), so ep_pos >= 2 + 3*i > i and the subtraction never wraps.
-    let mut result = alloc::vec::Vec::new();
+    let mut result = crate::try_with_capacity(payload_ep_positions.len())?;
     let mut ep_in_header: usize = 0;
     for (i, &ep_pos) in payload_ep_positions.iter().enumerate() {
         let rbsp_pos_of_ep = ep_pos - i;
@@ -391,7 +446,7 @@ fn compute_ep_positions_in_slice_data(
         let slice_data_ebsp_start = data_offset_rbsp + ep_in_header;
         result.push((ep_pos - slice_data_ebsp_start) as u32);
     }
-    result
+    Ok(result)
 }
 
 /// Calculate cropped dimensions from SPS conformance window
@@ -573,7 +628,7 @@ impl VideoDecoder {
                 );
             }
             if lf.sao_luma || lf.sao_chroma {
-                sao::apply_sao(&mut pic.frame, &maps.sao_map, lf.ctb_size);
+                sao::apply_sao(&mut pic.frame, &maps.sao_map, lf.ctb_size, &Budget::NONE)?;
             }
         }
 
@@ -806,7 +861,7 @@ impl VideoDecoder {
         ctx.set_ep_byte_positions(compute_ep_positions_in_slice_data(
             &nal.ep_byte_positions,
             data_offset,
-        ));
+        )?);
 
         // For continuation slices, inject maps from previous slices so that
         // CABAC context derivation (split_cu_flag, intra mode prediction, QP
@@ -983,7 +1038,8 @@ fn apply_loop_filters(
     pps: &params::Pps,
     ctx: &ctu::SliceContext<'_>,
     frame: &mut DecodedFrame,
-) {
+    budget: &Budget,
+) -> Result<()> {
     if !slice_header.slice_deblocking_filter_disabled_flag {
         let beta_offset = slice_header.slice_beta_offset_div2 as i32 * 2;
         let tc_offset = slice_header.slice_tc_offset_div2 as i32 * 2;
@@ -1012,8 +1068,9 @@ fn apply_loop_filters(
         );
     }
     if slice_header.slice_sao_luma_flag || slice_header.slice_sao_chroma_flag {
-        sao::apply_sao(frame, &ctx.sao_map, sps.ctb_size());
+        sao::apply_sao(frame, &ctx.sao_map, sps.ctb_size(), budget)?;
     }
+    Ok(())
 }
 
 /// Stateless decode of a single slice (for HEIC I-frame images).
@@ -1027,7 +1084,12 @@ fn decode_slice(
     pps: &params::Pps,
     frame: &mut DecodedFrame,
     stop: &dyn enough::Stop,
+    budget: &Budget,
 ) -> Result<()> {
+    // Everything the slice holds while it decodes, from its header's entry
+    // points to its maps, given back once it's done.
+    let escapes = core::mem::size_of::<u32>() * nal.ep_byte_positions.len();
+    let _slice = budget.charge(slice_bytes(sps, pps) + escapes as u64)?;
     let parse_result = slice::SliceHeader::parse(nal, sps, pps)?;
     let slice_header = parse_result.header;
     let data_offset = parse_result.data_offset;
@@ -1043,12 +1105,10 @@ fn decode_slice(
     ctx.set_ep_byte_positions(compute_ep_positions_in_slice_data(
         &nal.ep_byte_positions,
         data_offset,
-    ));
+    )?);
     ctx.decode_slice(frame, stop)?;
 
-    apply_loop_filters(&slice_header, sps, pps, &ctx, frame);
-
-    Ok(())
+    apply_loop_filters(&slice_header, sps, pps, &ctx, frame, budget)
 }
 
 #[cfg(test)]
@@ -1108,7 +1168,7 @@ mod tests {
     #[test]
     fn ep_positions_no_ep_bytes() {
         // No emulation prevention bytes at all
-        let got = compute_ep_positions_in_slice_data(&[], 28);
+        let got = compute_ep_positions_in_slice_data(&[], 28).unwrap();
         assert!(got.is_empty());
     }
 
@@ -1118,7 +1178,7 @@ mod tests {
         // 5000) sit well past the header, so the result is each EP's EBSP
         // position minus the slice_data EBSP start (= 28 since no EP byte
         // landed in the header).
-        let got = compute_ep_positions_in_slice_data(&[100, 5000], 28);
+        let got = compute_ep_positions_in_slice_data(&[100, 5000], 28).unwrap();
         assert_eq!(got, vec![72, 4972]);
     }
 
@@ -1128,7 +1188,7 @@ mod tests {
         // EP at EBSP pos 6000 falls inside slice_data (rbsp_pos = 6000 - 1 = 5999 >= 28).
         // The data_offset in EBSP space becomes 28 + 1 = 29 (one header-internal EP byte).
         // So the second EP's slice-data-EBSP offset = 6000 - 29 = 5971.
-        let got = compute_ep_positions_in_slice_data(&[10, 6000], 28);
+        let got = compute_ep_positions_in_slice_data(&[10, 6000], 28).unwrap();
         assert_eq!(got, vec![5971]);
     }
 

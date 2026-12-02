@@ -300,10 +300,6 @@ impl<'a> HeifContainer<'a> {
         })
     }
 
-    /// Get raw data for an item.
-    ///
-    /// Returns `Cow::Borrowed` for single-extent items (zero-copy),
-    /// and `Cow::Owned` for multi-extent items (concatenated).
     /// How many bytes [`Self::get_item_data`] would return for an item, from
     /// its extents, without reading or copying them.
     pub(crate) fn item_data_len(&self, item_id: u32) -> Result<u64> {
@@ -317,11 +313,30 @@ impl<'a> HeifContainer<'a> {
             .ok_or_else(|| at!(HeicError::InvalidData("extent total length overflow")))
     }
 
+    /// How many bytes [`Self::get_item_data`] copies for an item: none when
+    /// it's in one extent and is borrowed, or all of it when it's in more.
+    pub(crate) fn item_data_copy_len(&self, item_id: u32) -> Result<u64> {
+        let extents = self
+            .item_locations
+            .iter()
+            .find(|l| l.item_id == item_id)
+            .map_or(0, |l| l.extents.len());
+        if extents > 1 {
+            self.item_data_len(item_id)
+        } else {
+            Ok(0)
+        }
+    }
+
     /// The length of the whole file this container was parsed from.
     pub(crate) fn file_len(&self) -> usize {
         self.data.len()
     }
 
+    /// Get raw data for an item.
+    ///
+    /// Returns `Cow::Borrowed` for single-extent items (zero-copy),
+    /// and `Cow::Owned` for multi-extent items (concatenated).
     pub fn get_item_data(&self, item_id: u32) -> Result<Cow<'a, [u8]>> {
         let loc = self
             .item_locations

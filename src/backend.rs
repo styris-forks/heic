@@ -45,6 +45,7 @@ use heic_core::{BackendError, DecodedFrame, HevcBackend, HvccParams};
 use whereat::{ResultAtExt, at};
 
 use crate::Result;
+use crate::budget::Metered;
 use crate::error::HeicError;
 use crate::heif::HevcDecoderConfig;
 
@@ -282,7 +283,7 @@ pub(crate) fn decode_one_tile(
     height: u32,
     stop: &dyn Stop,
     limits: &crate::Limits,
-) -> Result<DecodedFrame> {
+) -> Result<Metered<DecodedFrame>> {
     if backends.is_empty() {
         return Err(at!(HeicError::NoBackendSelected));
     }
@@ -357,15 +358,18 @@ pub(crate) fn decode_one_tile(
             )));
             continue;
         }
-        // A native backend hands back a frame at the coded size.
-        limits.check_dimensions(coded_width, coded_height)?;
-        limits.check_memory(crate::hevc::frame_bytes(
-            coded_width,
-            coded_height,
-            config.chroma_format,
-        ))?;
+        // A native backend hands back a frame at the coded size, which is
+        // charged, while the size limits apply to the picture it crops to.
+        // What the backend allocates on its own side isn't counted.
+        limits.check_dimensions(
+            coded_width.saturating_sub(sps_meta.crop_left.saturating_add(sps_meta.crop_right)),
+            coded_height.saturating_sub(sps_meta.crop_top.saturating_add(sps_meta.crop_bottom)),
+        )?;
+        let frame_bytes = crate::hevc::frame_bytes(coded_width, coded_height, config.chroma_format);
+        limits.check_memory(frame_bytes)?;
+        let charge = limits.budget.charge(frame_bytes)?;
         match inst.decode_hevc(&params, image_data, stop) {
-            Ok(frame) => return Ok(frame),
+            Ok(frame) => return Ok(Metered::new(frame, charge)),
             Err(BackendError::LimitsExceeded(m)) => {
                 return Err(at!(HeicError::LimitExceeded(m)));
             }

@@ -345,7 +345,8 @@ Use `DecoderConfig::estimate_memory(width, height, layout)` (probe dimensions fi
 Designed for untrusted input. All decode paths enforce resource limits before allocation, not after.
 
 - **`#![forbid(unsafe_code)]`** — the entire crate, including SIMD dispatch via archmage
-- **Pre-decode limit checks** — `Limits` (max_width, max_height, max_pixels, max_memory_bytes) checked before every frame, grid tile, grid output and overlay canvas is allocated, at the size it really has: an HEVC picture at the coded size its SPS gives, not the ispe the container declares
+- **Pre-decode limit checks** — `Limits` (max_width, max_height, max_pixels, max_memory_bytes) checked before every frame, grid tile, grid output and overlay canvas is allocated, at the size it really has: an HEVC picture's memory at the coded size its SPS gives, not the ispe the container declares
+- **A memory budget** — `max_memory_bytes` is also enforced on what's really allocated: each decode counts every allocation of 64 KiB or more against it before making it, across all its threads, and refuses one that would go over with `LimitExceeded`. With the `fallible-alloc` feature, an allocation the system can't make is an error too, rather than an abort
 - **AV1 frame_size_limit** — `limits.max_pixels` fed directly into rav1d-safe's `Settings::frame_size_limit`, rejecting oversized frames during OBU parsing before pixel buffer allocation
 - **Decompression bomb protection** — unci decompressor capped at `min(512 MiB, limits.max_memory_bytes)` with expected size validated against declared dimensions
 - **Cooperative cancellation** — `enough::Stop` tokens checked in all decode loops (per-CTU for HEVC, per-row for unci, per-tile for grids, inside rav1d, inside zenflate decompression)

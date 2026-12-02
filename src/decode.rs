@@ -7,8 +7,9 @@ use core::cell::Cell;
 
 use enough::{Stop, Unstoppable};
 
-use whereat::{At, ResultAtExt, at};
+use whereat::{ResultAtExt, at};
 
+use crate::budget::{Charge, Metered};
 use crate::error::check_stop;
 use crate::heif::{self, CleanAperture, ColorInfo, FourCC, ItemType, Transform};
 use crate::hevc::transforms::DecodedFrameTransformExt;
@@ -132,7 +133,7 @@ fn decode_tiles_parallel(
     max_threads: Option<usize>,
     stop: &dyn Stop,
     limits: &Limits,
-) -> Result<Vec<crate::hevc::DecodedFrame>> {
+) -> Result<Vec<Frame>> {
     let decode_tile = |tile_data: &Cow<'_, [u8]>| {
         crate::hevc::decode_with_config_limited(tile_config, tile_data, stop, limits).at()
     };
@@ -188,15 +189,56 @@ pub(crate) static DEFAULT_LIMITS: Limits = Limits {
     max_pixels: Some(256 * 1024 * 1024),
     max_memory_bytes: Some(1024 * 1024 * 1024),
     alloc_pref: crate::alloc_util::AllocPreference::CodecDefault,
+    budget: crate::budget::Budget::NONE,
 };
 
-/// What a decoded frame holds: its planes, alpha and per-block maps.
-pub(crate) fn held_bytes(frame: &crate::hevc::DecodedFrame) -> u64 {
+/// A decoded frame and the charge for what it holds.
+pub(crate) type Frame = Metered<crate::hevc::DecodedFrame>;
+
+/// An item's data, borrowed from the file, or copied out of it when it's
+/// stored in more than one extent, with the charge for the copy.
+pub(crate) fn item_data<'a>(
+    container: &heif::HeifContainer<'a>,
+    id: u32,
+    limits: &Limits,
+) -> Result<Metered<Cow<'a, [u8]>>> {
+    let charge = limits.budget.charge(container.item_data_copy_len(id)?)?;
+    Ok(Metered::new(container.get_item_data(id)?, charge))
+}
+
+/// What a rotated or mirrored copy of `frame` holds: its planes and alpha,
+/// without the per-block maps only the decoder uses.
+fn plane_bytes(frame: &crate::hevc::DecodedFrame) -> u64 {
     let samples = frame.y_plane.len()
         + frame.cb_plane.len()
         + frame.cr_plane.len()
         + frame.alpha_plane.as_ref().map_or(0, Vec::len);
-    (samples * 2 + frame.deblock_flags.len() + frame.qp_map.len()) as u64
+    samples as u64 * 2
+}
+
+/// What a decoded frame holds: its planes, alpha and per-block maps.
+pub(crate) fn held_bytes(frame: &crate::hevc::DecodedFrame) -> u64 {
+    plane_bytes(frame) + (frame.deblock_flags.len() + frame.qp_map.len()) as u64
+}
+
+/// `frame`'s visible pixels in `layout`, charged before they're made.
+pub(crate) fn to_layout(
+    frame: &crate::hevc::DecodedFrame,
+    layout: PixelLayout,
+    limits: &Limits,
+) -> Result<Metered<Vec<u8>>> {
+    let pixels = u64::from(frame.cropped_width()) * u64::from(frame.cropped_height());
+    let charge = limits
+        .budget
+        .charge(pixels.saturating_mul(layout.bytes_per_pixel() as u64))?;
+    let data = match layout {
+        PixelLayout::Rgb8 => frame.to_rgb(),
+        PixelLayout::Rgba8 => frame.to_rgba(),
+        PixelLayout::Bgr8 => frame.to_bgr(),
+        PixelLayout::Bgra8 => frame.to_bgra(),
+    }
+    .map_err(crate::error::at_core)?;
+    Ok(Metered::new(data, charge))
 }
 
 /// Checks that `frame`, which stays allocated, and an output of
@@ -224,6 +266,9 @@ pub(crate) struct Grid {
     /// The data of every tile listing together, which the grid holds while
     /// it decodes.
     tile_bytes: u64,
+    /// The part of it copied out of the file, from tiles stored in more
+    /// than one extent.
+    copied_bytes: u64,
 }
 
 impl Grid {
@@ -232,7 +277,7 @@ impl Grid {
         item: &heif::Item,
         limits: &Limits,
     ) -> Result<Self> {
-        let data = container.get_item_data(item.id)?;
+        let data = item_data(container, item.id, limits)?;
         if data.len() < 8 {
             return Err(at!(HeicError::InvalidData("Grid descriptor too short")));
         }
@@ -274,9 +319,11 @@ impl Grid {
         // The same tile can be listed many times, and a tile stored in more
         // than one extent is copied for each listing, so the total is
         // refused before anything is gathered.
-        let tile_bytes = tile_ids.iter().try_fold(0u64, |total, &id| {
-            Ok::<_, At<HeicError>>(total.saturating_add(container.item_data_len(id)?))
-        })?;
+        let (mut tile_bytes, mut copied_bytes) = (0u64, 0u64);
+        for &id in &tile_ids {
+            tile_bytes = tile_bytes.saturating_add(container.item_data_len(id)?);
+            copied_bytes = copied_bytes.saturating_add(container.item_data_copy_len(id)?);
+        }
         if tile_bytes > container.file_len() as u64 {
             return Err(at!(HeicError::LimitExceeded(
                 "grid tile data is larger than the file"
@@ -293,6 +340,7 @@ impl Grid {
             tile_width,
             tile_height,
             tile_bytes,
+            copied_bytes,
         })
     }
 
@@ -315,28 +363,60 @@ impl Grid {
         Ok(tile_limits)
     }
 
+    /// Every listing's tile data copied out of the file, to keep after the
+    /// file is gone, with the charge for all of it.
+    #[cfg(feature = "zencodec")]
+    pub(crate) fn owned_tile_data(
+        &self,
+        container: &heif::HeifContainer<'_>,
+        limits: &Limits,
+    ) -> Result<Metered<Vec<Vec<u8>>>> {
+        let list = (self.tile_ids.len() * core::mem::size_of::<Vec<u8>>()) as u64;
+        let charge = limits.budget.charge(list.saturating_add(self.tile_bytes))?;
+        let mut tiles = crate::try_with_capacity(self.tile_ids.len())?;
+        for &id in &self.tile_ids {
+            let tile = match container.get_item_data(id)? {
+                Cow::Owned(tile) => tile,
+                Cow::Borrowed(data) => {
+                    let mut tile = crate::try_with_capacity(data.len())?;
+                    tile.extend_from_slice(data);
+                    tile
+                }
+            };
+            tiles.push(tile);
+        }
+        Ok(Metered::new(tiles, charge))
+    }
+
+    /// Every listing's tile data, with the charge for the list and for the
+    /// tiles copied out of the file.
     pub(crate) fn tile_data<'a>(
         &self,
         container: &heif::HeifContainer<'a>,
-    ) -> Result<Vec<Cow<'a, [u8]>>> {
-        self.tile_ids
-            .iter()
-            .map(|&id| container.get_item_data(id))
-            .collect()
+        limits: &Limits,
+    ) -> Result<Metered<Vec<Cow<'a, [u8]>>>> {
+        let list = (self.tile_ids.len() * core::mem::size_of::<Cow<'a, [u8]>>()) as u64;
+        let charge = limits
+            .budget
+            .charge(list.saturating_add(self.copied_bytes))?;
+        let mut tiles = crate::try_with_capacity(self.tile_ids.len())?;
+        for &id in &self.tile_ids {
+            tiles.push(container.get_item_data(id)?);
+        }
+        Ok(Metered::new(tiles, charge))
     }
 }
 
-/// Core decode-to-frame implementation shared by all entry points.
+/// Core decode-to-frame implementation shared by all entry points. `limits`
+/// carry the decode's budget, from [`Limits::metered`].
 pub(crate) fn decode_to_frame(
     data: &[u8],
-    limits: Option<&Limits>,
+    limits: &Limits,
     stop: &dyn Stop,
     max_threads: Option<usize>,
     backends: &[crate::Backend],
     apply_orientation: bool,
-) -> Result<crate::hevc::DecodedFrame> {
-    let limits = limits.unwrap_or(&DEFAULT_LIMITS);
-
+) -> Result<Frame> {
     check_stop(stop)?;
 
     let container = heif::parse(data, stop)?;
@@ -382,7 +462,9 @@ pub(crate) fn decode_to_frame(
         && let Some(alpha_plane) =
             decode_alpha_plane(&container, alpha_id, &frame, &alpha_limits, stop, backends)
     {
+        let (alpha_plane, charge) = alpha_plane.into_parts();
         frame.alpha_plane = Some(alpha_plane);
+        frame.absorb(charge);
     }
 
     Ok(frame)
@@ -397,7 +479,7 @@ fn decode_item(
     limits: &Limits,
     stop: &dyn Stop,
     max_threads: Option<usize>,
-) -> Result<crate::hevc::DecodedFrame> {
+) -> Result<Frame> {
     if budget.depth > MAX_DERIVED_DEPTH {
         return Err(at!(HeicError::InvalidData(
             "Derived image reference chain too deep"
@@ -419,7 +501,7 @@ fn decode_item(
             if let Some((w, h)) = item.dimensions {
                 limits.check_dimensions(w, h)?;
             }
-            let image_data = container.get_item_data(item.id)?;
+            let image_data = item_data(container, item.id, limits)?;
             if let Some(ref config) = item.hevc_config {
                 let (w, h) = item.dimensions.unwrap_or((0, 0));
                 crate::backend::decode_one_tile(
@@ -446,7 +528,7 @@ fn decode_item(
         ItemType::Av01 => {
             #[cfg(feature = "av1")]
             {
-                let image_data = container.get_item_data(item.id)?;
+                let image_data = item_data(container, item.id, limits)?;
                 decode_av1_item(item, &image_data, limits, stop)?
             }
             #[cfg(not(feature = "av1"))]
@@ -459,7 +541,7 @@ fn decode_item(
         ItemType::Unci => {
             #[cfg(feature = "unci")]
             {
-                let image_data = container.get_item_data(item.id)?;
+                let image_data = item_data(container, item.id, limits)?;
                 decode_unci_item(item, &image_data, limits, stop)?
             }
             #[cfg(not(feature = "unci"))]
@@ -519,26 +601,26 @@ fn decode_item(
             Transform::CleanAperture(clap) => {
                 apply_clean_aperture(&mut frame, clap);
             }
+            // The new frame is charged before it's made, and the old one is
+            // given back once it's replaced.
             Transform::Mirror(mirror) if apply_orientation => {
-                frame = match mirror.axis {
-                    0 => frame
-                        .mirror_vertical()
-                        .map_err(crate::error::hevc_at)
-                        .at()?,
-                    1 => frame
-                        .mirror_horizontal()
-                        .map_err(crate::error::hevc_at)
-                        .at()?,
-                    _ => frame,
+                let charge = limits.budget.charge(plane_bytes(&frame))?;
+                let mirrored = match mirror.axis {
+                    0 => frame.mirror_vertical(),
+                    1 => frame.mirror_horizontal(),
+                    _ => continue,
                 };
+                frame = Metered::new(mirrored.map_err(crate::error::hevc_at).at()?, charge);
             }
             Transform::Rotation(rotation) if apply_orientation => {
-                frame = match rotation.angle {
-                    90 => frame.rotate_90_cw().map_err(crate::error::hevc_at).at()?,
-                    180 => frame.rotate_180().map_err(crate::error::hevc_at).at()?,
-                    270 => frame.rotate_270_cw().map_err(crate::error::hevc_at).at()?,
-                    _ => frame,
+                let charge = limits.budget.charge(plane_bytes(&frame))?;
+                let rotated = match rotation.angle {
+                    90 => frame.rotate_90_cw(),
+                    180 => frame.rotate_180(),
+                    270 => frame.rotate_270_cw(),
+                    _ => continue,
                 };
+                frame = Metered::new(rotated.map_err(crate::error::hevc_at).at()?, charge);
             }
             // Orientation skipped (apply_orientation == false at the primary item).
             Transform::Mirror(_) | Transform::Rotation(_) => {}
@@ -556,7 +638,7 @@ fn decode_iden(
     limits: &Limits,
     stop: &dyn Stop,
     max_threads: Option<usize>,
-) -> Result<crate::hevc::DecodedFrame> {
+) -> Result<Frame> {
     let source_ids = container.get_item_references(iden_item.id, FourCC::DIMG);
     let source_id = source_ids
         .first()
@@ -589,7 +671,7 @@ fn decode_tmap(
     limits: &Limits,
     stop: &dyn Stop,
     max_threads: Option<usize>,
-) -> Result<crate::hevc::DecodedFrame> {
+) -> Result<Frame> {
     let source_ids = container.get_item_references(tmap_item.id, FourCC::DIMG);
     let &base_id = source_ids
         .first()
@@ -617,8 +699,8 @@ fn decode_iovl(
     limits: &Limits,
     stop: &dyn Stop,
     max_threads: Option<usize>,
-) -> Result<crate::hevc::DecodedFrame> {
-    let iovl_data = container.get_item_data(iovl_item.id)?;
+) -> Result<Frame> {
+    let iovl_data = item_data(container, iovl_item.id, limits)?;
 
     // ISO/IEC 23008-12 ImageOverlay layout (sample-style descriptor, not a
     // FullBox — the version/flags pair is 2 bytes, not 4):
@@ -741,10 +823,9 @@ fn decode_iovl(
     };
 
     // Each tile decodes on its own while the canvas is held.
-    let tile_limits = limits.share(
-        crate::hevc::frame_bytes(canvas_width, canvas_height, chroma_format),
-        1,
-    )?;
+    let canvas_bytes = crate::hevc::frame_bytes(canvas_width, canvas_height, chroma_format);
+    let tile_limits = limits.share(canvas_bytes, 1)?;
+    let canvas_charge = limits.budget.charge(canvas_bytes)?;
     let mut output = crate::hevc::DecodedFrame::with_params(
         canvas_width,
         canvas_height,
@@ -789,7 +870,7 @@ fn decode_iovl(
     output.cr_plane.fill((fill_cr as u16) << bd_shift);
 
     // Composite tiles, treating tile 0 specially so we don't decode it twice.
-    let mut decoded_first: Option<crate::hevc::DecodedFrame> = Some(first_tile);
+    let mut decoded_first: Option<Frame> = Some(first_tile);
     for (idx, &tile_id) in tile_ids.iter().enumerate() {
         check_stop(stop)?;
 
@@ -876,7 +957,7 @@ fn decode_iovl(
         }
     }
 
-    Ok(output)
+    Ok(Metered::new(output, canvas_charge))
 }
 
 /// AV1 arm of the alpha-plane codec dispatch in [`decode_alpha_plane`].
@@ -890,7 +971,7 @@ fn decode_av1_alpha(
     image_data: &[u8],
     limits: &Limits,
     stop: &dyn Stop,
-) -> Option<crate::hevc::DecodedFrame> {
+) -> Option<Frame> {
     if item.av1_config.is_some() {
         decode_av1_item(item, image_data, limits, stop).ok()
     } else {
@@ -908,7 +989,7 @@ fn decode_av1_alpha(
     _image_data: &[u8],
     _limits: &Limits,
     _stop: &dyn Stop,
-) -> Option<crate::hevc::DecodedFrame> {
+) -> Option<Frame> {
     None
 }
 
@@ -923,7 +1004,7 @@ fn decode_av1_item(
     image_data: &[u8],
     limits: &Limits,
     stop: &dyn Stop,
-) -> Result<crate::hevc::DecodedFrame> {
+) -> Result<Frame> {
     use rav1d_safe::{Decoder, Planes, Settings};
 
     let config = item
@@ -945,6 +1026,7 @@ fn decode_av1_item(
 
     // Concatenated AV1 payload (config OBUs + image data). Attacker-influenced
     // size (capped at 256 MiB above), so the per-site default is fallible.
+    let _obu_charge = limits.budget.charge(total_len as u64)?;
     let mut obu_data: Vec<u8> =
         crate::alloc_util::vec_with_capacity(limits.alloc_pref, true, total_len)?;
     obu_data.extend_from_slice(&config.config_obus);
@@ -1013,6 +1095,10 @@ fn decode_av1_item(
 
     limits.check_dimensions(width, height)?;
     limits.check_memory(av1_bytes(width, height, chroma_format))?;
+    let output_charge =
+        limits
+            .budget
+            .charge(crate::hevc::frame_bytes(width, height, chroma_format))?;
     let mut output =
         crate::hevc::DecodedFrame::with_params(width, height, bit_depth, chroma_format)
             .map_err(crate::error::at_core)?;
@@ -1094,7 +1180,7 @@ fn decode_av1_item(
     output.color_primaries = color_info.primaries as u8;
     output.transfer_characteristics = color_info.transfer_characteristics as u8;
 
-    Ok(output)
+    Ok(Metered::new(output, output_charge))
 }
 
 /// Decode an uncompressed HEIF (unci) image item.
@@ -1108,7 +1194,7 @@ fn decode_unci_item(
     image_data: &[u8],
     limits: &Limits,
     stop: &dyn Stop,
-) -> Result<crate::hevc::DecodedFrame> {
+) -> Result<Frame> {
     let unc_config = item
         .uncompressed_config
         .as_ref()
@@ -1171,6 +1257,7 @@ fn decode_unci_item(
         0
     };
     limits.check_memory(crate::hevc::frame_bytes(width, height, 3).saturating_add(decompressed))?;
+    let _decompressed_charge = limits.budget.charge(decompressed)?;
     let expected_size = expected_size as usize;
 
     check_stop(stop)?;
@@ -1212,6 +1299,9 @@ fn decode_unci_item(
     }
 
     // Create output frame — use RGB (chroma_format=3 = 4:4:4) for unci
+    let output_charge = limits
+        .budget
+        .charge(crate::hevc::frame_bytes(width, height, 3))?;
     let mut output = crate::hevc::DecodedFrame::with_params(width, height, 8, 3)
         .map_err(crate::error::at_core)?;
 
@@ -1316,7 +1406,7 @@ fn decode_unci_item(
         output.matrix_coeffs = 0;
     }
 
-    Ok(output)
+    Ok(Metered::new(output, output_charge))
 }
 
 /// Decode a grid-based HEIC image
@@ -1327,7 +1417,7 @@ fn decode_grid(
     limits: &Limits,
     stop: &dyn Stop,
     max_threads: Option<usize>,
-) -> Result<crate::hevc::DecodedFrame> {
+) -> Result<Frame> {
     let grid = Grid::parse(container, grid_item, limits)?;
     let first_tile = &grid.first_tile;
 
@@ -1351,28 +1441,34 @@ fn decode_grid(
         )));
     };
 
-    let tile_limits = grid.tile_limits(
-        limits,
-        crate::hevc::frame_bytes(grid.width, grid.height, chroma_format),
-    )?;
+    let output_bytes = crate::hevc::frame_bytes(grid.width, grid.height, chroma_format);
+    let tile_limits = grid.tile_limits(limits, output_bytes)?;
+    let output_charge = limits.budget.charge(output_bytes)?;
     let mut output =
         crate::hevc::DecodedFrame::with_params(grid.width, grid.height, bit_depth, chroma_format)
             .map_err(crate::error::at_core)?;
 
     check_stop(stop)?;
-    let tile_data = grid.tile_data(container)?;
+    // Only HEVC tiles are decoded from gathered data. Others are decoded as
+    // items, which read their own.
+    let tile_data = if first_tile.hevc_config.is_some() {
+        grid.tile_data(container, limits)?
+    } else {
+        Metered::new(Vec::new(), Charge::NONE)
+    };
     let cols = grid.cols as usize;
 
     // A row of tiles at a time, blitted and dropped before the next row, so
     // the output and one row are the most held at once.
-    for (row, row_data) in tile_data.chunks(cols).enumerate() {
-        let tiles: Vec<crate::hevc::DecodedFrame> = match first_tile.hevc_config.as_ref() {
+    for row in 0..grid.rows as usize {
+        let row_data = || &tile_data[row * cols..(row + 1) * cols];
+        let tiles: Vec<Frame> = match first_tile.hevc_config.as_ref() {
             #[cfg(feature = "parallel")]
             Some(config) => {
-                decode_tiles_parallel(row_data, config, max_threads, stop, &tile_limits)?
+                decode_tiles_parallel(row_data(), config, max_threads, stop, &tile_limits)?
             }
             #[cfg(not(feature = "parallel"))]
-            Some(config) => row_data
+            Some(config) => row_data()
                 .iter()
                 .map(|data| {
                     check_stop(stop)?;
@@ -1425,7 +1521,7 @@ fn decode_grid(
         }
     }
 
-    Ok(output)
+    Ok(Metered::new(output, output_charge))
 }
 
 /// Copy a single decoded tile into the correct position in the output grid frame.
@@ -1513,14 +1609,13 @@ fn blit_tile_to_grid(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_decode_grid_streaming(
     data: &[u8],
-    limits: Option<&Limits>,
+    limits: &Limits,
     stop: &dyn Stop,
     layout: PixelLayout,
     output: &mut [u8],
     max_threads: Option<usize>,
     backends: &[crate::Backend],
 ) -> Result<Option<(u32, u32)>> {
-    let limits = limits.unwrap_or(&DEFAULT_LIMITS);
     // `backends` is only consumed by the sequential fallback path that is
     // cfg-gated to `not(feature = "parallel")`. Silence unused-var warning
     // when parallel is on.
@@ -1597,7 +1692,7 @@ pub(crate) fn try_decode_grid_streaming(
 
     // Collect tile data
     check_stop(stop)?;
-    let tile_data_list = grid.tile_data(&container)?;
+    let tile_data_list = grid.tile_data(&container, limits)?;
 
     // Stream tiles: decode, color-convert directly to output, drop
     #[cfg(feature = "parallel")]
@@ -1695,14 +1790,13 @@ pub(crate) fn try_decode_grid_streaming(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_decode_grid_to_sink(
     data: &[u8],
-    limits: Option<&Limits>,
+    limits: &Limits,
     stop: &dyn Stop,
     layout: PixelLayout,
     sink: &mut dyn crate::RowSink,
     max_threads: Option<usize>,
     backends: &[crate::Backend],
 ) -> Result<Option<(u32, u32)>> {
-    let limits = limits.unwrap_or(&DEFAULT_LIMITS);
     // `backends` is only consumed by the sequential fallback path that is
     // cfg-gated to `not(feature = "parallel")`. Silence unused-var warning
     // when parallel is on.
@@ -1762,7 +1856,7 @@ pub(crate) fn try_decode_grid_to_sink(
 
     // Collect tile data
     check_stop(stop)?;
-    let tile_data_list = grid.tile_data(&container)?;
+    let tile_data_list = grid.tile_data(&container, limits)?;
 
     let bpp = layout.bytes_per_pixel();
 
@@ -1781,11 +1875,11 @@ pub(crate) fn try_decode_grid_to_sink(
 
         let y_offset = row * tile_height;
         let min_bytes = output_width as usize * strip_h as usize * bpp;
-        let strip_buf = sink.demand(y_offset, strip_h, min_bytes);
+        let strip_buf = sink.try_demand(y_offset, strip_h, min_bytes)?;
 
         // Decode tiles for this row
         #[cfg(feature = "parallel")]
-        let row_tiles: Vec<crate::hevc::DecodedFrame> = decode_tiles_parallel(
+        let row_tiles: Vec<Frame> = decode_tiles_parallel(
             &tile_data_list[row_start..row_end],
             tile_config,
             max_threads,
@@ -1794,7 +1888,7 @@ pub(crate) fn try_decode_grid_to_sink(
         )?;
 
         #[cfg(not(feature = "parallel"))]
-        let row_tiles: Vec<crate::hevc::DecodedFrame> = {
+        let row_tiles: Vec<Frame> = {
             let _ = max_threads; // unused without parallel feature
             tile_data_list[row_start..row_end]
                 .iter()
@@ -1990,9 +2084,9 @@ fn decode_alpha_plane(
     limits: &Limits,
     stop: &dyn Stop,
     backends: &[crate::Backend],
-) -> Option<Vec<u16>> {
+) -> Option<Metered<Vec<u16>>> {
     let alpha_item = container.get_item(alpha_id)?;
-    let alpha_data = container.get_item_data(alpha_id).ok()?;
+    let alpha_data = item_data(container, alpha_id, limits).ok()?;
 
     // `limits` already leaves out the primary frame and the alpha plane, and
     // the decoder checks the alpha frame against it at its coded size.
@@ -2023,6 +2117,7 @@ fn decode_alpha_plane(
     // Full-image alpha plane, sized from the (untrusted) primary dimensions →
     // default fallible. This fn returns Option, so an alloc failure maps to
     // `None` (the same graceful give-up as the other `?`/`.ok()?` sites here).
+    let plane_charge = limits.budget.charge(total_pixels as u64 * 2).ok()?;
     let mut alpha_plane: Vec<u16> =
         crate::alloc_util::vec_with_capacity(limits.alloc_pref, true, total_pixels).ok()?;
 
@@ -2078,7 +2173,7 @@ fn decode_alpha_plane(
         }
     }
 
-    Some(alpha_plane)
+    Some(Metered::new(alpha_plane, plane_charge))
 }
 
 /// Decode the HDR gain map from a HEIC/HEIF file.
@@ -2093,7 +2188,11 @@ fn decode_alpha_plane(
 ///    reference is decoded as the grayscale gain map.
 ///
 /// The Apple path is preferred when both are present.
-pub(crate) fn decode_gain_map(data: &[u8], backends: &[crate::Backend]) -> Result<HdrGainMap> {
+pub(crate) fn decode_gain_map(
+    data: &[u8],
+    limits: &Limits,
+    backends: &[crate::Backend],
+) -> Result<Metered<HdrGainMap>> {
     let container = heif::parse(data, &Unstoppable)?;
     let primary_item = container
         .primary_item()
@@ -2112,15 +2211,13 @@ pub(crate) fn decode_gain_map(data: &[u8], backends: &[crate::Backend]) -> Resul
             .get_item(gainmap_id)
             .ok_or_else(|| at!(HeicError::InvalidData("Missing tmap gain map item")))?;
         // Optional XMP attached to the tmap item itself (rare but allowed).
-        let xmp = container
-            .find_xmp_for_item(tmap_item)
-            .map(|c| c.into_owned());
         return decode_gainmap_image_item(
             &container,
             &gainmap_item,
-            xmp,
+            container.find_xmp_for_item(tmap_item),
             Some(iso_bytes),
             GainMapOrigin::HeifTmap,
+            limits,
             backends,
         );
     }
@@ -2138,11 +2235,10 @@ pub(crate) fn decode_gain_map(data: &[u8], backends: &[crate::Backend]) -> Resul
         return decode_gainmap_image_item(
             &container,
             &gainmap_item,
-            container
-                .find_xmp_for_item(gainmap_id)
-                .map(|c| c.into_owned()),
+            container.find_xmp_for_item(gainmap_id),
             None,
             GainMapOrigin::AppleAuxItem,
+            limits,
             backends,
         );
     }
@@ -2155,14 +2251,14 @@ pub(crate) fn decode_gain_map(data: &[u8], backends: &[crate::Backend]) -> Resul
 /// Returns `(tmap_item_id, gainmap_item_id, iso21496_bytes)`. Per
 /// av1-avif §4.2.2 and ISO 21496-1, `tmap` references `[base, gainmap]`
 /// via `dimg`; the second reference is the gain map image.
-pub(crate) fn find_tmap_gain_map(
-    container: &heif::HeifContainer<'_>,
-) -> Option<(u32, u32, Vec<u8>)> {
+pub(crate) fn find_tmap_gain_map<'a>(
+    container: &heif::HeifContainer<'a>,
+) -> Option<(u32, u32, Cow<'a, [u8]>)> {
     for tmap in container.items().filter(|i| i.item_type == ItemType::Tmap) {
         let refs = container.get_item_references(tmap.id, FourCC::DIMG);
         // Need at least two references (base + gain map); skip otherwise.
         let &gainmap_id = refs.get(1)?;
-        let iso_bytes = container.get_item_data(tmap.id).ok()?.into_owned();
+        let iso_bytes = container.get_item_data(tmap.id).ok()?;
         if iso_bytes.is_empty() {
             continue;
         }
@@ -2176,21 +2272,22 @@ pub(crate) fn find_tmap_gain_map(
 fn decode_gainmap_image_item(
     container: &heif::HeifContainer<'_>,
     gainmap_item: &heif::Item,
-    xmp: Option<Vec<u8>>,
-    iso21496: Option<Vec<u8>>,
+    xmp: Option<Cow<'_, [u8]>>,
+    iso21496: Option<Cow<'_, [u8]>>,
     origin: GainMapOrigin,
+    limits: &Limits,
     backends: &[crate::Backend],
-) -> Result<HdrGainMap> {
+) -> Result<Metered<HdrGainMap>> {
     let counter = DerivedCounter::new(0);
     let frame = decode_item(
         container,
         gainmap_item,
         DecodeBudget::root(&counter, backends),
-        &DEFAULT_LIMITS,
+        limits,
         &Unstoppable,
         None,
     )?;
-    check_output(&DEFAULT_LIMITS, &frame, 1)?;
+    check_output(limits, &frame, 1)?;
 
     let width = frame.cropped_width();
     let height = frame.cropped_height();
@@ -2204,6 +2301,9 @@ fn decode_gainmap_image_item(
     let y_start = frame.crop_top;
     let x_start = frame.crop_left;
 
+    // What the gain map keeps: its plane, and its own copies of its metadata.
+    let metadata = xmp.as_ref().map_or(0, |m| m.len()) + iso21496.as_ref().map_or(0, |m| m.len());
+    let charge = limits.budget.charge((total_pixels + metadata) as u64)?;
     // Full-image gain-map grayscale plane. Direct-API path (no caller
     // AllocPreference reaches here), so `CodecDefault` resolves to this site's
     // own default: fallible, because `total_pixels` is image-sized.
@@ -2226,15 +2326,16 @@ fn decode_gainmap_image_item(
         }
     }
 
-    Ok(HdrGainMap {
+    let gain_map = HdrGainMap {
         data: grayscale,
         width,
         height,
         bit_depth,
-        xmp,
-        iso21496,
+        xmp: xmp.map(Cow::into_owned),
+        iso21496: iso21496.map(Cow::into_owned),
         origin,
-    })
+    };
+    Ok(Metered::new(gain_map, charge))
 }
 
 /// Check if the primary image has an HDR gain map, by either mechanism.
@@ -2357,32 +2458,22 @@ pub(crate) fn decode_thumbnail(
         .get_item(thumb_id)
         .ok_or_else(|| at!(HeicError::InvalidData("Thumbnail item not found")))?;
 
-    let stop: &dyn Stop = &Unstoppable;
+    let limits = DEFAULT_LIMITS.metered();
     let counter = DerivedCounter::new(0);
     let frame = decode_item(
         &container,
         &thumb_item,
         DecodeBudget::root(&counter, backends),
-        &DEFAULT_LIMITS,
-        stop,
+        &limits,
+        &Unstoppable,
         None,
     )?;
-    check_output(&DEFAULT_LIMITS, &frame, layout.bytes_per_pixel() as u64)?;
-
-    let width = frame.cropped_width();
-    let height = frame.cropped_height();
-
-    let pixels = match layout {
-        PixelLayout::Rgb8 => frame.to_rgb().map_err(crate::error::at_core)?,
-        PixelLayout::Rgba8 => frame.to_rgba().map_err(crate::error::at_core)?,
-        PixelLayout::Bgr8 => frame.to_bgr().map_err(crate::error::at_core)?,
-        PixelLayout::Bgra8 => frame.to_bgra().map_err(crate::error::at_core)?,
-    };
+    check_output(&limits, &frame, layout.bytes_per_pixel() as u64)?;
 
     Ok(Some(DecodeOutput {
-        data: pixels,
-        width,
-        height,
+        data: to_layout(&frame, layout, &limits)?.into_inner(),
+        width: frame.cropped_width(),
+        height: frame.cropped_height(),
         layout,
     }))
 }
@@ -2451,7 +2542,11 @@ pub(crate) fn has_depth(data: &[u8]) -> Result<bool> {
 }
 
 /// Decode the depth map auxiliary image.
-pub(crate) fn decode_depth(data: &[u8], backends: &[crate::Backend]) -> Result<crate::DepthMap> {
+pub(crate) fn decode_depth(
+    data: &[u8],
+    limits: &Limits,
+    backends: &[crate::Backend],
+) -> Result<crate::DepthMap> {
     use crate::auxiliary::{AuxiliaryImageType, parse_depth_representation_info};
 
     let container = heif::parse(data, &Unstoppable)?;
@@ -2495,11 +2590,11 @@ pub(crate) fn decode_depth(data: &[u8], backends: &[crate::Backend]) -> Result<c
         &container,
         &depth_item,
         DecodeBudget::root(&counter, backends),
-        &DEFAULT_LIMITS,
+        limits,
         &Unstoppable,
         None,
     )?;
-    check_output(&DEFAULT_LIMITS, &frame, 2)?;
+    check_output(limits, &frame, 2)?;
 
     let width = frame.cropped_width();
     let height = frame.cropped_height();
@@ -2512,6 +2607,7 @@ pub(crate) fn decode_depth(data: &[u8], backends: &[crate::Backend]) -> Result<c
 
     // Full-image depth (Y) plane. Direct-API path; `CodecDefault` resolves to
     // the site default: fallible, because `total_pixels` is image-sized.
+    let _depth_charge = limits.budget.charge(total_pixels as u64 * 2)?;
     let mut depth_data: Vec<u16> = crate::alloc_util::vec_with_capacity(
         crate::alloc_util::AllocPreference::CodecDefault,
         true,
@@ -2551,31 +2647,22 @@ pub(crate) fn decode_auxiliary_item(
         .get_item(item_id)
         .ok_or_else(|| at!(HeicError::InvalidData("auxiliary item not found")))?;
 
+    let limits = DEFAULT_LIMITS.metered();
     let counter = DerivedCounter::new(0);
     let frame = decode_item(
         &container,
         &item,
         DecodeBudget::root(&counter, backends),
-        &DEFAULT_LIMITS,
+        &limits,
         &Unstoppable,
         None,
     )?;
-    check_output(&DEFAULT_LIMITS, &frame, layout.bytes_per_pixel() as u64)?;
-
-    let width = frame.cropped_width();
-    let height = frame.cropped_height();
-
-    let pixels = match layout {
-        PixelLayout::Rgb8 => frame.to_rgb().map_err(crate::error::at_core)?,
-        PixelLayout::Rgba8 => frame.to_rgba().map_err(crate::error::at_core)?,
-        PixelLayout::Bgr8 => frame.to_bgr().map_err(crate::error::at_core)?,
-        PixelLayout::Bgra8 => frame.to_bgra().map_err(crate::error::at_core)?,
-    };
+    check_output(&limits, &frame, layout.bytes_per_pixel() as u64)?;
 
     Ok(DecodeOutput {
-        data: pixels,
-        width,
-        height,
+        data: to_layout(&frame, layout, &limits)?.into_inner(),
+        width: frame.cropped_width(),
+        height: frame.cropped_height(),
         layout,
     })
 }
@@ -2587,8 +2674,9 @@ pub(crate) fn decode_auxiliary_item(
 fn decode_aux_to_grayscale(
     container: &heif::HeifContainer<'_>,
     item_id: u32,
+    limits: &Limits,
     backends: &[crate::Backend],
-) -> Result<(Vec<u8>, u32, u32)> {
+) -> Result<(Metered<Vec<u8>>, u32, u32)> {
     let item = container
         .get_item(item_id)
         .ok_or_else(|| at!(HeicError::InvalidData("auxiliary item not found")))?;
@@ -2598,11 +2686,11 @@ fn decode_aux_to_grayscale(
         container,
         &item,
         DecodeBudget::root(&counter, backends),
-        &DEFAULT_LIMITS,
+        limits,
         &Unstoppable,
         None,
     )?;
-    check_output(&DEFAULT_LIMITS, &frame, 1)?;
+    check_output(limits, &frame, 1)?;
 
     let width = frame.cropped_width();
     let height = frame.cropped_height();
@@ -2617,6 +2705,7 @@ fn decode_aux_to_grayscale(
         .ok_or_else(|| at!(HeicError::LimitExceeded("auxiliary dimensions overflow")))?;
     // Full-image auxiliary grayscale plane. Direct-API path; `CodecDefault`
     // resolves to the site default: fallible, because it is image-sized.
+    let charge = limits.budget.charge(total_pixels as u64)?;
     let mut grayscale: Vec<u8> = crate::alloc_util::vec_with_capacity(
         crate::alloc_util::AllocPreference::CodecDefault,
         true,
@@ -2636,7 +2725,7 @@ fn decode_aux_to_grayscale(
         }
     }
 
-    Ok((grayscale, width, height))
+    Ok((Metered::new(grayscale, charge), width, height))
 }
 
 /// Decode all segmentation mattes from a HEIC file.
@@ -2678,11 +2767,17 @@ pub(crate) fn decode_mattes(
     ];
 
     let mut mattes = Vec::new();
+    // Each matte is held while the next decodes, so all share one budget.
+    let limits = DEFAULT_LIMITS.metered();
+    let mut held = Charge::NONE;
 
     for (aux_type, urn) in matte_urns {
         let aux_ids = container.find_auxiliary_items(primary_item.id, urn);
         if let Some(&aux_id) = aux_ids.first() {
-            let (pixels, width, height) = decode_aux_to_grayscale(&container, aux_id, backends)?;
+            let (pixels, width, height) =
+                decode_aux_to_grayscale(&container, aux_id, &limits, backends)?;
+            let (pixels, charge) = pixels.into_parts();
+            held.absorb(charge);
             mattes.push(crate::SegmentationMatte {
                 data: pixels,
                 width,
@@ -2713,9 +2808,10 @@ pub(crate) fn decode_matte(
         return Ok(None);
     };
 
-    let (pixels, width, height) = decode_aux_to_grayscale(&container, aux_id, backends)?;
+    let (pixels, width, height) =
+        decode_aux_to_grayscale(&container, aux_id, &DEFAULT_LIMITS.metered(), backends)?;
     Ok(Some(crate::SegmentationMatte {
-        data: pixels,
+        data: pixels.into_inner(),
         width,
         height,
         matte_type: matte_type.clone(),
@@ -2725,6 +2821,55 @@ pub(crate) fn decode_matte(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Once a decode returns, its budget holds exactly what its frame does,
+    /// and nothing once the frame is dropped, so every other charge was
+    /// given back. At its peak it never charges more than the estimate it's
+    /// checked against, so nothing was charged twice.
+    #[test]
+    fn a_decode_holds_only_its_frame_once_it_returns() {
+        let example: &[u8] = include_bytes!("../testdata/libheif-examples/example.heic");
+        let hdr: &[u8] = include_bytes!("../testdata/apple-hdr/hdr-sample.heic");
+        for file in [example, hdr] {
+            let limits = DEFAULT_LIMITS.metered();
+            let frame = decode_to_frame(
+                file,
+                &limits,
+                &Unstoppable,
+                None,
+                &[crate::Backend::Rust],
+                true,
+            )
+            .unwrap();
+            assert_eq!(limits.budget.used_and_peak().0 as u64, held_bytes(&frame));
+            drop(frame);
+            assert_eq!(limits.budget.used_and_peak().0, 0);
+        }
+
+        let container = heif::parse(example, &Unstoppable).unwrap();
+        let item = container.primary_item().unwrap();
+        let config = item.hevc_config.as_ref().unwrap();
+        let data = container.get_item_data(item.id).unwrap();
+        let parsed = crate::hevc::config_parsed_bytes(config, &data);
+        // Each escape's position is 8 bytes of the parse and 4 of a slice.
+        let estimate = crate::hevc::config_decode_bytes(config).unwrap() + parsed * 3 / 2;
+        let limits = DEFAULT_LIMITS.metered();
+        let frame = decode_to_frame(
+            example,
+            &limits,
+            &Unstoppable,
+            None,
+            &[crate::Backend::Rust],
+            true,
+        )
+        .unwrap();
+        let peak = limits.budget.used_and_peak().1 as u64;
+        assert!(
+            held_bytes(&frame) + parsed <= peak && peak <= estimate,
+            "peak {peak}, frame {}, parse {parsed}, estimate {estimate}",
+            held_bytes(&frame)
+        );
+    }
 
     /// H-2 regression: the per-decode-request `decode_item` budget caps
     /// the total number of derived-image traversals, so a crafted graph
