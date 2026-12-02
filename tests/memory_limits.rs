@@ -1352,3 +1352,88 @@ fn extents_that_take_no_bytes_are_refused() {
         mib(peak)
     );
 }
+
+/// A container's lists are capped in total rather than per box, so
+/// repeating a box can't multiply what parsing it allocates. Thirty `iloc`
+/// boxes of 65,535 items took 215 MiB from 11 MiB of file.
+#[test]
+fn repeated_boxes_share_one_cap() {
+    let _s = serial();
+    let t = Tile::new();
+    let wrap = |children: Vec<Vec<u8>>| {
+        let mut meta = vec![full(b"pitm", 0, 0, &1u16.to_be_bytes())];
+        meta.extend(children);
+        let meta = full(b"meta", 0, 0, &meta.concat());
+        [bx(b"ftyp", b"heic\0\0\0\0mif1heic"), meta].concat()
+    };
+    let repeat = |n: usize, each: Vec<u8>| vec![each; n].concat();
+    let ids = || 0..65_535u16;
+    let iloc = {
+        let mut p = vec![0, 0];
+        p.extend_from_slice(&65_535u16.to_be_bytes());
+        for id in ids() {
+            p.extend_from_slice(&id.to_be_bytes());
+            p.extend_from_slice(&[0, 0, 0, 1]);
+        }
+        full(b"iloc", 0, 0, &p)
+    };
+    let ipma = {
+        let mut p = 65_535u32.to_be_bytes().to_vec();
+        for id in ids() {
+            p.extend_from_slice(&id.to_be_bytes());
+            p.push(0);
+        }
+        full(b"ipma", 0, 0, &p)
+    };
+    let iinf = {
+        let mut p = 65_535u16.to_be_bytes().to_vec();
+        for id in ids() {
+            let mut e = id.to_be_bytes().to_vec();
+            e.extend_from_slice(&[0, 0]);
+            e.extend_from_slice(b"hvc1");
+            e.push(0);
+            p.extend(full(b"infe", 2, 0, &e));
+        }
+        full(b"iinf", 0, 0, &p)
+    };
+    let iref = {
+        let mut p = Vec::new();
+        for id in ids() {
+            let mut e = id.to_be_bytes().to_vec();
+            e.extend_from_slice(&[0, 0]);
+            p.extend(bx(b"dimg", &e));
+        }
+        full(b"iref", 0, 0, &p)
+    };
+    let empty_nals = hvcc(&t.config, &vec![Vec::new(); 65_535]);
+    let files = [
+        ("iloc", wrap(vec![repeat(30, iloc)])),
+        ("ipma", wrap(vec![bx(b"iprp", &repeat(30, ipma))])),
+        ("iinf", wrap(vec![repeat(10, iinf)])),
+        ("iref", wrap(vec![repeat(10, iref)])),
+        (
+            "ipco",
+            wrap(vec![bx(
+                b"iprp",
+                &repeat(4, bx(b"ipco", &repeat(65_535, bx(b"zzzz", &[])))),
+            )]),
+        ),
+        (
+            "hvcC NAL units",
+            wrap(vec![bx(b"iprp", &bx(b"ipco", &repeat(10, empty_nals)))]),
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, file) in &files {
+        let (out, peak) = measure(|| heif::parse(file, &Unstoppable).map(|_| ()));
+        if out.is_ok() || peak > 16 * MIB {
+            failures.push(format!(
+                "repeated {name} in {}: {:?}, peak {}",
+                mib(file.len()),
+                out.map_err(|e| e.error().to_string()),
+                mib(peak)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

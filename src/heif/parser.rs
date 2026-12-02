@@ -26,6 +26,8 @@ const MAX_PROPERTIES: u32 = 65_536;
 const MAX_EXTENTS_PER_ITEM: u32 = 1_024;
 const MAX_REFERENCES: u32 = 65_536;
 const MAX_REFS_PER_ENTRY: u32 = 4_096;
+/// Across every `hvcC`, as each NAL unit is kept as its own `Vec`.
+const MAX_CONFIG_NAL_UNITS: usize = 65_536;
 const MAX_COMPATIBLE_BRANDS: usize = 256;
 const MAX_STRING_LENGTH: usize = 4_096;
 const MAX_NAL_UNIT_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
@@ -77,6 +79,8 @@ pub struct HeifContainer<'a> {
     mdat_length: Option<usize>,
     /// Where each item's entries are in the lists above
     index: Index,
+    /// How many NAL units the `hvcC` properties parsed so far list
+    config_nal_units: usize,
 }
 
 /// Each entry of a list as its item id and position, sorted, so an item's
@@ -658,6 +662,7 @@ pub(crate) fn parse_traced<'a>(
         mdat_offset: None,
         mdat_length: None,
         index: Index::default(),
+        config_nal_units: 0,
     };
 
     // Track whether we found a meta box (still image) or moov box (image sequence)
@@ -866,7 +871,8 @@ fn parse_iloc_inner(
         count
     };
 
-    if item_count > MAX_ITEMS {
+    let listed = container.as_ref().map_or(0, |c| c.item_locations.len());
+    if item_count as usize + listed > MAX_ITEMS as usize {
         return Err(at!(HeicError::LimitExceeded(
             "iloc item count exceeds limit"
         )));
@@ -996,6 +1002,7 @@ pub(crate) fn iloc_entries(iloc: &Box<'_>, stop: &dyn Stop) -> Result<(Vec<ItemL
         mdat_offset: None,
         mdat_length: None,
         index: Index::default(),
+        config_nal_units: 0,
     };
     let read = parse_iloc(iloc, &mut scratch, stop)?;
     Ok((scratch.item_locations, read))
@@ -1048,7 +1055,7 @@ fn parse_iinf(iinf: &Box<'_>, container: &mut HeifContainer<'_>, stop: &dyn Stop
         count
     };
 
-    if entry_count > MAX_ITEMS {
+    if entry_count as usize + container.item_infos.len() > MAX_ITEMS as usize {
         return Err(at!(HeicError::LimitExceeded(
             "iinf entry count exceeds limit"
         )));
@@ -1187,14 +1194,22 @@ fn parse_iprp(
 
 fn parse_ipco(ipco: &Box<'_>, container: &mut HeifContainer<'_>, stop: &dyn Stop) -> Result<()> {
     // Properties are stored in order - index is implicit (1-based in ipma, 0-based here)
-    for (prop_count, child) in BoxIterator::new(ipco.content).enumerate() {
+    for child in BoxIterator::new(ipco.content) {
         check_stop(stop)?;
-        if prop_count >= MAX_PROPERTIES as usize {
+        if container.properties.len() >= MAX_PROPERTIES as usize {
             return Err(at!(HeicError::LimitExceeded(
                 "property count exceeds limit"
             )));
         }
         let prop = parse_property(&child);
+        if let ItemProperty::HevcConfig(config) = &prop {
+            container.config_nal_units += config.nal_units.len();
+            if container.config_nal_units > MAX_CONFIG_NAL_UNITS {
+                return Err(at!(HeicError::LimitExceeded(
+                    "hvcC NAL unit count exceeds limit"
+                )));
+            }
+        }
         container.properties.push(prop);
     }
 
@@ -1536,6 +1551,11 @@ fn parse_hvcc(hvcc: &Box<'_>) -> Result<HevcDecoderConfig> {
             if pos + nalu_len > content.len() {
                 break;
             }
+            if nal_units.len() == MAX_CONFIG_NAL_UNITS {
+                return Err(at!(HeicError::LimitExceeded(
+                    "hvcC NAL unit count exceeds limit"
+                )));
+            }
 
             nal_units.push(content[pos..pos + nalu_len].to_vec());
             pos += nalu_len;
@@ -1599,8 +1619,6 @@ fn parse_iref(iref: &Box<'_>, container: &mut HeifContainer<'_>, stop: &dyn Stop
     let version = content[0];
     let remaining = &content[4..];
 
-    let mut total_refs = 0u32;
-
     // iref contains child boxes, each is a reference type
     for child in BoxIterator::new(remaining) {
         check_stop(stop)?;
@@ -1609,7 +1627,7 @@ fn parse_iref(iref: &Box<'_>, container: &mut HeifContainer<'_>, stop: &dyn Stop
         let mut pos = 0;
 
         while pos < data.len() {
-            if total_refs >= MAX_REFERENCES {
+            if container.item_references.len() >= MAX_REFERENCES as usize {
                 return Err(at!(HeicError::LimitExceeded(
                     "reference count exceeds limit"
                 )));
@@ -1668,7 +1686,6 @@ fn parse_iref(iref: &Box<'_>, container: &mut HeifContainer<'_>, stop: &dyn Stop
                 from_item_id: from_id,
                 to_item_ids: to_ids,
             });
-            total_refs += 1;
         }
     }
 
@@ -1693,7 +1710,7 @@ fn parse_ipma(ipma: &Box<'_>, container: &mut HeifContainer<'_>, stop: &dyn Stop
     ]);
     pos += 4;
 
-    if entry_count > MAX_ITEMS {
+    if entry_count as usize + container.property_associations.len() > MAX_ITEMS as usize {
         return Err(at!(HeicError::LimitExceeded(
             "ipma entry count exceeds limit"
         )));
@@ -2949,6 +2966,7 @@ mod colr_tests {
             mdat_offset: None,
             mdat_length: None,
             index: Index::default(),
+            config_nal_units: 0,
         };
         c.index = Index::new(&c).unwrap();
         c
