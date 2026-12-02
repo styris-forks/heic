@@ -540,48 +540,120 @@ impl DecodedFrame {
         needed
     }
 
+    /// Converts the visible pixels to RGB exactly as [`to_rgb`](Self::to_rgb)
+    /// does, a run of at most 1,024 pixels of a row at a time into a buffer
+    /// on the stack, and hands each run to `put` with the index of its first
+    /// pixel. The other layouts are made from these, so they get the same
+    /// fast conversion and the same values.
+    fn rgb_runs(&self, mut put: impl FnMut(usize, &[u8])) {
+        const RUN: u32 = 1024;
+        let mut buf = [0u8; RUN as usize * 3];
+        let shift = self.bit_depth - 8;
+        let y_start = self.crop_top;
+        let y_end = self.height.saturating_sub(self.crop_bottom);
+        let x_start = self.crop_left;
+        let x_end = self.width.saturating_sub(self.crop_right);
+        let w = self.width as usize;
+        let c_stride = self.c_stride();
+        let mut pixel = 0usize;
+        for y in y_start..y_end {
+            let mut x = x_start;
+            while x < x_end {
+                let end = (x + RUN).min(x_end);
+                let rgb = &mut buf[..(end - x) as usize * 3];
+                match self.chroma_format {
+                    1 if self.matrix_coeffs != 0 => color_convert::convert_420_to_rgb(
+                        &self.y_plane,
+                        &self.cb_plane,
+                        &self.cr_plane,
+                        w,
+                        c_stride,
+                        y,
+                        y + 1,
+                        x,
+                        end,
+                        shift as u32,
+                        self.full_range,
+                        self.matrix_coeffs,
+                        rgb,
+                    ),
+                    3 if self.matrix_coeffs != 0 => color_convert::convert_444_to_rgb(
+                        &self.y_plane,
+                        &self.cb_plane,
+                        &self.cr_plane,
+                        w,
+                        c_stride,
+                        y,
+                        y + 1,
+                        x,
+                        end,
+                        shift as u32,
+                        self.full_range,
+                        self.matrix_coeffs,
+                        rgb,
+                    ),
+                    _ => {
+                        for (px, out) in (x..end).zip(rgb.as_chunks_mut::<3>().0) {
+                            let y_val =
+                                (self.y_plane[y as usize * w + px as usize] >> shift) as i32;
+                            let (cb_val, cr_val) = self.get_chroma(px, y, shift);
+                            let (r, g, b) = self.ycbcr_to_rgb(y_val, cb_val, cr_val);
+                            out.copy_from_slice(&[r, g, b]);
+                        }
+                    }
+                }
+                put(pixel, rgb);
+                pixel += (end - x) as usize;
+                x = end;
+            }
+        }
+    }
+
+    /// The alpha of the `index`th visible pixel, 255 without an alpha plane.
+    fn alpha_at(&self, index: usize, shift: u8) -> u8 {
+        self.alpha_plane
+            .as_ref()
+            .and_then(|alpha| alpha.get(index))
+            .map_or(255, |&a| (a >> shift).min(255) as u8)
+    }
+
+    /// Writes the visible pixels into `output` as `N`-byte pixels whose
+    /// first three bytes are R, G and B in the order `order` picks, with
+    /// alpha as the fourth when `N` is 4. Nothing is written into an output
+    /// shorter than the pixels need.
+    fn write_layout_into<const N: usize>(&self, output: &mut [u8], order: [usize; 3]) -> usize {
+        let needed = self.total_cropped_bytes(N);
+        let Some(output) = output.get_mut(..needed) else {
+            return needed;
+        };
+        let shift = self.bit_depth - 8;
+        self.rgb_runs(|first, rgb| {
+            let run = &mut output[first * N..(first + rgb.len() / 3) * N];
+            for (k, (out, px)) in run
+                .as_chunks_mut::<N>()
+                .0
+                .iter_mut()
+                .zip(rgb.as_chunks::<3>().0)
+                .enumerate()
+            {
+                out[0] = px[order[0]];
+                out[1] = px[order[1]];
+                out[2] = px[order[2]];
+                if N == 4 {
+                    out[N - 1] = self.alpha_at(first + k, shift);
+                }
+            }
+        });
+        needed
+    }
+
     /// Convert YCbCr to interleaved BGRA bytes with conformance window cropping.
     ///
     /// Returns `cropped_width * cropped_height * 4` bytes in B, G, R, A order.
     /// Uses real alpha from [`alpha_plane`](Self::alpha_plane) if present, otherwise 255.
     pub fn to_bgra(&self) -> Result<Vec<u8>> {
-        let mut bgra = with_capacity(self.total_cropped_bytes(4))?;
-        let shift = self.bit_depth - 8;
-
-        let y_start = self.crop_top;
-        let y_end = self.height.saturating_sub(self.crop_bottom);
-        let x_start = self.crop_left;
-        let x_end = self.width.saturating_sub(self.crop_right);
-
-        let mut pixel_idx = 0usize;
-        let w = self.width as usize;
-        for y in y_start..y_end {
-            for x in x_start..x_end {
-                let y_idx = y as usize * w + x as usize;
-                let y_val = (self.y_plane[y_idx] >> shift) as i32;
-
-                let (cb_val, cr_val) = self.get_chroma(x, y, shift);
-
-                let (r, g, b) = self.ycbcr_to_rgb(y_val, cb_val, cr_val);
-                bgra.push(b);
-                bgra.push(g);
-                bgra.push(r);
-
-                let alpha = if let Some(ref alpha) = self.alpha_plane {
-                    if pixel_idx < alpha.len() {
-                        (alpha[pixel_idx] >> shift).min(255) as u8
-                    } else {
-                        255
-                    }
-                } else {
-                    255
-                };
-                bgra.push(alpha);
-
-                pixel_idx += 1;
-            }
-        }
-
+        let mut bgra = zeroed_vec(self.total_cropped_bytes(4))?;
+        self.write_bgra_into(&mut bgra);
         Ok(bgra)
     }
 
@@ -589,143 +661,35 @@ impl DecodedFrame {
     ///
     /// Returns `cropped_width * cropped_height * 3` bytes in B, G, R order.
     pub fn to_bgr(&self) -> Result<Vec<u8>> {
-        let mut bgr = with_capacity(self.total_cropped_bytes(3))?;
-        let shift = self.bit_depth - 8;
-
-        let y_start = self.crop_top;
-        let y_end = self.height.saturating_sub(self.crop_bottom);
-        let x_start = self.crop_left;
-        let x_end = self.width.saturating_sub(self.crop_right);
-        let w = self.width as usize;
-
-        for y in y_start..y_end {
-            for x in x_start..x_end {
-                let y_idx = y as usize * w + x as usize;
-                let y_val = (self.y_plane[y_idx] >> shift) as i32;
-                let (cb_val, cr_val) = self.get_chroma(x, y, shift);
-
-                let (r, g, b) = self.ycbcr_to_rgb(y_val, cb_val, cr_val);
-                bgr.push(b);
-                bgr.push(g);
-                bgr.push(r);
-            }
-        }
-
+        let mut bgr = zeroed_vec(self.total_cropped_bytes(3))?;
+        self.write_bgr_into(&mut bgr);
         Ok(bgr)
     }
 
     /// Write cropped pixels into a pre-allocated buffer in RGBA format.
     ///
-    /// The buffer must be at least `cropped_width * cropped_height * 4` bytes.
-    /// Returns the number of bytes written. Uses real alpha if present, otherwise 255.
+    /// The buffer must be at least `cropped_width * cropped_height * 4` bytes,
+    /// or nothing is written. Returns the number of bytes written. Uses real
+    /// alpha if present, otherwise 255.
     pub fn write_rgba_into(&self, output: &mut [u8]) -> usize {
-        let shift = self.bit_depth - 8;
-
-        let y_start = self.crop_top;
-        let y_end = self.height.saturating_sub(self.crop_bottom);
-        let x_start = self.crop_left;
-        let x_end = self.width.saturating_sub(self.crop_right);
-
-        let mut offset = 0;
-        let mut pixel_idx = 0usize;
-        for y in y_start..y_end {
-            for x in x_start..x_end {
-                let y_idx = y as usize * self.width as usize + x as usize;
-                let y_val = (self.y_plane[y_idx] >> shift) as i32;
-                let (cb_val, cr_val) = self.get_chroma(x, y, shift);
-                let (r, g, b) = self.ycbcr_to_rgb(y_val, cb_val, cr_val);
-                let alpha = if let Some(ref alpha) = self.alpha_plane {
-                    if pixel_idx < alpha.len() {
-                        (alpha[pixel_idx] >> shift).min(255) as u8
-                    } else {
-                        255
-                    }
-                } else {
-                    255
-                };
-                if offset + 4 <= output.len() {
-                    output[offset] = r;
-                    output[offset + 1] = g;
-                    output[offset + 2] = b;
-                    output[offset + 3] = alpha;
-                    offset += 4;
-                }
-                pixel_idx += 1;
-            }
-        }
-        self.total_cropped_bytes(4)
+        self.write_layout_into::<4>(output, [0, 1, 2])
     }
 
     /// Write cropped pixels into a pre-allocated buffer in BGRA format.
     ///
-    /// The buffer must be at least `cropped_width * cropped_height * 4` bytes.
-    /// Returns the number of bytes written. Uses real alpha if present, otherwise 255.
+    /// The buffer must be at least `cropped_width * cropped_height * 4` bytes,
+    /// or nothing is written. Returns the number of bytes written. Uses real
+    /// alpha if present, otherwise 255.
     pub fn write_bgra_into(&self, output: &mut [u8]) -> usize {
-        let shift = self.bit_depth - 8;
-
-        let y_start = self.crop_top;
-        let y_end = self.height.saturating_sub(self.crop_bottom);
-        let x_start = self.crop_left;
-        let x_end = self.width.saturating_sub(self.crop_right);
-
-        let mut offset = 0;
-        let mut pixel_idx = 0usize;
-        for y in y_start..y_end {
-            for x in x_start..x_end {
-                let y_idx = y as usize * self.width as usize + x as usize;
-                let y_val = (self.y_plane[y_idx] >> shift) as i32;
-                let (cb_val, cr_val) = self.get_chroma(x, y, shift);
-                let (r, g, b) = self.ycbcr_to_rgb(y_val, cb_val, cr_val);
-                let alpha = if let Some(ref alpha) = self.alpha_plane {
-                    if pixel_idx < alpha.len() {
-                        (alpha[pixel_idx] >> shift).min(255) as u8
-                    } else {
-                        255
-                    }
-                } else {
-                    255
-                };
-                if offset + 4 <= output.len() {
-                    output[offset] = b;
-                    output[offset + 1] = g;
-                    output[offset + 2] = r;
-                    output[offset + 3] = alpha;
-                    offset += 4;
-                }
-                pixel_idx += 1;
-            }
-        }
-        self.total_cropped_bytes(4)
+        self.write_layout_into::<4>(output, [2, 1, 0])
     }
 
     /// Write cropped pixels into a pre-allocated buffer in BGR format.
     ///
-    /// The buffer must be at least `cropped_width * cropped_height * 3` bytes.
-    /// Returns the number of bytes written.
+    /// The buffer must be at least `cropped_width * cropped_height * 3` bytes,
+    /// or nothing is written. Returns the number of bytes written.
     pub fn write_bgr_into(&self, output: &mut [u8]) -> usize {
-        let shift = self.bit_depth - 8;
-
-        let y_start = self.crop_top;
-        let y_end = self.height.saturating_sub(self.crop_bottom);
-        let x_start = self.crop_left;
-        let x_end = self.width.saturating_sub(self.crop_right);
-
-        let mut offset = 0;
-        for y in y_start..y_end {
-            for x in x_start..x_end {
-                let y_idx = y as usize * self.width as usize + x as usize;
-                let y_val = (self.y_plane[y_idx] >> shift) as i32;
-                let (cb_val, cr_val) = self.get_chroma(x, y, shift);
-                let (r, g, b) = self.ycbcr_to_rgb(y_val, cb_val, cr_val);
-                if offset + 3 <= output.len() {
-                    output[offset] = b;
-                    output[offset + 1] = g;
-                    output[offset + 2] = r;
-                    offset += 3;
-                }
-            }
-        }
-        self.total_cropped_bytes(3)
+        self.write_layout_into::<3>(output, [2, 1, 0])
     }
 
     /// Convert YCbCr to interleaved RGBA bytes with conformance window cropping.
@@ -733,43 +697,8 @@ impl DecodedFrame {
     /// Returns `cropped_width * cropped_height * 4` bytes in R, G, B, A order.
     /// Uses real alpha from [`alpha_plane`](Self::alpha_plane) if present, otherwise 255.
     pub fn to_rgba(&self) -> Result<Vec<u8>> {
-        let mut rgba = with_capacity(self.total_cropped_bytes(4))?;
-        let shift = self.bit_depth - 8;
-
-        // Iterate over cropped region
-        let y_start = self.crop_top;
-        let y_end = self.height.saturating_sub(self.crop_bottom);
-        let x_start = self.crop_left;
-        let x_end = self.width.saturating_sub(self.crop_right);
-
-        let mut pixel_idx = 0usize;
-        for y in y_start..y_end {
-            for x in x_start..x_end {
-                let y_idx = y as usize * self.width as usize + x as usize;
-                let y_val = (self.y_plane[y_idx] >> shift) as i32;
-
-                let (cb_val, cr_val) = self.get_chroma(x, y, shift);
-
-                let (r, g, b) = self.ycbcr_to_rgb(y_val, cb_val, cr_val);
-                rgba.push(r);
-                rgba.push(g);
-                rgba.push(b);
-
-                let alpha = if let Some(ref alpha) = self.alpha_plane {
-                    if pixel_idx < alpha.len() {
-                        (alpha[pixel_idx] >> shift).min(255) as u8
-                    } else {
-                        255
-                    }
-                } else {
-                    255
-                };
-                rgba.push(alpha);
-
-                pixel_idx += 1;
-            }
-        }
-
+        let mut rgba = zeroed_vec(self.total_cropped_bytes(4))?;
+        self.write_rgba_into(&mut rgba);
         Ok(rgba)
     }
 
@@ -1367,6 +1296,72 @@ mod tests {
         // total_cropped_pixels and bytes must therefore be 0, not many GiB.
         assert_eq!(frame.total_cropped_pixels(), 0);
         assert_eq!(frame.total_cropped_bytes(4), 0);
+    }
+
+    /// RGBA, BGR and BGRA hold exactly `to_rgb`'s values, with the alpha
+    /// plane's, for every chroma format and depth, the identity matrix,
+    /// rows wider than one run of the conversion, and odd crops.
+    #[test]
+    fn every_layout_holds_to_rgbs_values() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..240 {
+            let chroma = (case % 4) as u8;
+            let depth = [8u8, 10, 12][case / 4 % 3];
+            let (w, h) = if case % 5 == 0 {
+                (2100, 3)
+            } else {
+                (1 + (next() % 70) as u32, 1 + (next() % 30) as u32)
+            };
+            let mut f = DecodedFrame::with_params(w, h, depth, chroma).unwrap();
+            let top = (1u64 << depth) as u16;
+            for s in f
+                .y_plane
+                .iter_mut()
+                .chain(&mut f.cb_plane)
+                .chain(&mut f.cr_plane)
+            {
+                *s = (next() % u64::from(top)) as u16;
+            }
+            f.matrix_coeffs = [0u8, 1, 5, 6, 9][case / 12 % 5];
+            f.full_range = case % 2 == 0;
+            f.crop_left = (next() % 3) as u32 % w;
+            f.crop_top = (next() % 2) as u32 % h;
+            let pixels = f.total_cropped_pixels();
+            f.alpha_plane = Some(
+                (0..pixels)
+                    .map(|_| (next() % u64::from(top)) as u16)
+                    .collect(),
+            );
+            let shift = depth - 8;
+            let rgb = f.to_rgb().unwrap();
+            let alpha: Vec<u8> = f
+                .alpha_plane
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|&a| (a >> shift).min(255) as u8)
+                .collect();
+            let rgba: Vec<u8> = rgb
+                .chunks(3)
+                .zip(&alpha)
+                .flat_map(|(p, &a)| [p[0], p[1], p[2], a])
+                .collect();
+            let bgra: Vec<u8> = rgb
+                .chunks(3)
+                .zip(&alpha)
+                .flat_map(|(p, &a)| [p[2], p[1], p[0], a])
+                .collect();
+            let bgr: Vec<u8> = rgb.chunks(3).flat_map(|p| [p[2], p[1], p[0]]).collect();
+            assert!(f.to_rgba().unwrap() == rgba, "RGBA, case {case}");
+            assert!(f.to_bgra().unwrap() == bgra, "BGRA, case {case}");
+            assert!(f.to_bgr().unwrap() == bgr, "BGR, case {case}");
+        }
     }
 
     /// Regression for CR-1 (companion): same as above but vertical.
