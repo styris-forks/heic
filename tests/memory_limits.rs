@@ -1601,3 +1601,49 @@ fn transformed_grids_stream_into_the_callers_buffer() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// `decode` streams a grid into the output it returns, holding a row of
+/// tiles alongside it rather than the whole grid, and gives the same bytes
+/// as converting the whole grid.
+#[test]
+fn decode_streams_a_grid_into_its_output() {
+    let _s = serial();
+    let t = Tile::new();
+    let mut unlimited = Limits::default();
+    unlimited.max_memory_bytes = None;
+    let (rows, cols) = (4, 4);
+    let output = (t.width * cols) as usize * (t.height * rows) as usize * 3;
+    let tile_pixels = t.width as usize * t.height as usize * 4;
+    let mut failures = Vec::new();
+    for (name, props) in [("upright", vec![]), ("rotated", vec![irot(1)])] {
+        let file = grid_of(&t, rows, cols, props, false);
+        let (_, streamed) = decode_by("decode_into", &file, &unlimited);
+        let (out, peak) = decode_by("decode", &file, &unlimited);
+        if out != "Ok" || peak > output + streamed + tile_pixels + UNCOUNTED {
+            failures.push(format!(
+                "{name}: {out}, peak {}, output {} and decode_into {}",
+                mib(peak),
+                mib(output),
+                mib(streamed)
+            ));
+        }
+        let whole = decode_yuv(&file, &unlimited).unwrap();
+        for (layout, expected) in [
+            (PixelLayout::Rgb8, whole.to_rgb()),
+            (PixelLayout::Rgba8, whole.to_rgba()),
+            (PixelLayout::Bgr8, whole.to_bgr()),
+            (PixelLayout::Bgra8, whole.to_bgra()),
+        ] {
+            let decoded = CONFIG
+                .decode_request(&file)
+                .with_output_layout(layout)
+                .with_limits(&unlimited)
+                .decode()
+                .unwrap();
+            if decoded.data != expected.unwrap() {
+                failures.push(format!("{name} in {layout:?} differs from the whole grid"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

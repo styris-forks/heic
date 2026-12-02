@@ -1461,6 +1461,29 @@ impl<'a> DecodeRequest<'a> {
     /// [`Self::decode`] under `limits`, which carry a budget, with the
     /// output's charge for whoever goes on holding it.
     pub(crate) fn decode_under(self, limits: &Limits) -> Result<budget::Metered<DecodeOutput>> {
+        // A grid that streams goes straight into an output of its own,
+        // without the whole grid held beside it.
+        let mut streamed = None;
+        if let Some((width, height)) = decode::try_decode_grid_streaming(
+            self.data,
+            limits,
+            self.stop.unwrap_or(&Unstoppable),
+            self.layout,
+            decode::GridOutput::Own(&mut streamed),
+            self.max_threads,
+            self._config.backends(),
+            self.apply_orientation,
+        )? && let Some(data) = streamed
+        {
+            let (data, charge) = data.into_parts();
+            let output = DecodeOutput {
+                data,
+                width,
+                height,
+                layout: self.layout,
+            };
+            return Ok(budget::Metered::new(output, charge));
+        }
         let frame = self.frame(limits)?;
         self.check_output(limits, &frame)?;
         let (data, charge) = decode::to_layout(&frame, self.layout, limits)?.into_parts();
@@ -1515,7 +1538,7 @@ impl<'a> DecodeRequest<'a> {
             &limits,
             self.stop.unwrap_or(&Unstoppable),
             self.layout,
-            output,
+            decode::GridOutput::Caller(output),
             self.max_threads,
             self._config.backends(),
             self.apply_orientation,

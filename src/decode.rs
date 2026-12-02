@@ -1653,6 +1653,12 @@ impl Placement {
         self.x == [1, 0, 0] && self.y == [0, 1, 0] && (self.width, self.height) == (width, height)
     }
 
+    /// Whether samples keep their order and only move, as when the grid is
+    /// cropped but not turned.
+    fn keeps_order(&self) -> bool {
+        [self.x[0], self.x[1], self.y[0], self.y[1]] == [1, 0, 0, 1]
+    }
+
     /// Whether converting each of `grid`'s tiles on its own gives exactly
     /// the pixels converting the whole grid would, once placed. Subsampled
     /// chroma lines up only when the tiles start on even samples, and a
@@ -1709,6 +1715,24 @@ fn place_tile(
     pixels.resize(len, 0);
     write_layout(tile, layout, &mut pixels);
     let width = placement.width as usize;
+    if placement.keeps_order() {
+        // Each row only moves, so whatever of it isn't cropped away is
+        // copied whole.
+        let left = i64::from(dst_x) + placement.x[2];
+        let first = (-left).clamp(0, i64::from(copy_w));
+        let end = (i64::from(placement.width) - left).clamp(first, i64::from(copy_w));
+        for ty in 0..copy_h {
+            let y = i64::from(dst_y + ty) + placement.y[2];
+            if y < 0 || y >= i64::from(placement.height) || first == end {
+                continue;
+            }
+            let from = (ty as usize * copy_w as usize + first as usize) * bpp;
+            let to = (y as usize * width + (left + first) as usize) * bpp;
+            let len = (end - first) as usize * bpp;
+            output[to..to + len].copy_from_slice(&pixels[from..from + len]);
+        }
+        return Ok(());
+    }
     for ty in 0..copy_h {
         for tx in 0..copy_w {
             let Some((x, y)) = placement.place(dst_x + tx, dst_y + ty) else {
@@ -1720,6 +1744,15 @@ fn place_tile(
         }
     }
     Ok(())
+}
+
+/// Where a streamed grid's pixels go.
+pub(crate) enum GridOutput<'a> {
+    /// A buffer the caller made, at least as large as the image.
+    Caller(&'a mut [u8]),
+    /// A buffer made for the image and charged to the decode's budget, left
+    /// in the slot once the grid is found to stream.
+    Own(&'a mut Option<Metered<Vec<u8>>>),
 }
 
 /// Try to decode a grid image directly into an RGB output buffer,
@@ -1737,7 +1770,7 @@ pub(crate) fn try_decode_grid_streaming(
     limits: &Limits,
     stop: &dyn Stop,
     layout: PixelLayout,
-    output: &mut [u8],
+    output: GridOutput<'_>,
     max_threads: Option<usize>,
     backends: &[crate::Backend],
     apply_orientation: bool,
@@ -1775,7 +1808,10 @@ pub(crate) fn try_decode_grid_streaming(
         None => return Ok(None),
     };
     let placement = Placement::of(&primary_item, grid.width, grid.height, apply_orientation)?;
-    let placed = !placement.is_upright(grid.width, grid.height);
+    // An output of heic's own is converted tile by tile exactly as the whole
+    // grid would be, so `decode` gives the same bytes whichever way it goes.
+    let own = matches!(output, GridOutput::Own(_));
+    let placed = own || !placement.is_upright(grid.width, grid.height);
     if placed && !placement.converts_exactly(&grid, tile_config.chroma_format) {
         return Ok(None);
     }
@@ -1790,21 +1826,33 @@ pub(crate) fn try_decode_grid_streaming(
                 "output buffer size overflows usize",
             ))
         })?;
-    if output.len() < required {
+    if let GridOutput::Caller(buf) = &output
+        && buf.len() < required
+    {
         return Err(at!(HeicError::BufferTooSmall {
             required,
-            actual: output.len(),
+            actual: buf.len(),
         }));
     }
 
-    // The output is the caller's, so only the tile data is held alongside,
-    // and the pixels of a tile being placed.
+    // Only the tile data, the pixels of a tile being placed, and an output
+    // of heic's own are held alongside the tiles.
     let placing = if placed {
         u64::from(tile_width) * u64::from(tile_height) * bpp as u64
     } else {
         0
     };
-    let tile_limits = grid.tile_limits(limits, placing)?;
+    let held = placing + if own { required as u64 } else { 0 };
+    let tile_limits = grid.tile_limits(limits, held)?;
+    let output: &mut [u8] = match output {
+        GridOutput::Caller(buf) => buf,
+        GridOutput::Own(slot) => {
+            let charge = limits.budget.charge(required as u64)?;
+            let mut buf = crate::try_with_capacity(required)?;
+            buf.resize(required, 0);
+            slot.insert(Metered::new(buf, charge)).as_mut_slice()
+        }
+    };
 
     // Determine color conversion overrides from grid item's colr nclx
     let color_override = match container.item_nclx(primary_item.id) {
