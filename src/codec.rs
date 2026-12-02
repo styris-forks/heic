@@ -1352,7 +1352,7 @@ impl HeicStreamDecoder {
         stop: &dyn enough::Stop,
         _probe_info: &crate::ImageInfo,
     ) -> Result<Option<GridState>, At<HeicError>> {
-        use crate::heif::{self, ItemType};
+        use crate::heif;
 
         stop.check().map_err(|r| at!(HeicError::Cancelled(r)))?;
 
@@ -1365,35 +1365,18 @@ impl HeicStreamDecoder {
                 &owned
             }
         };
-        let primary_item = container
-            .primary_item()
-            .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
-
-        // Must be a grid with no transforms and no alpha
-        if primary_item.item_type != ItemType::Grid {
+        // Strips come out top to bottom, so a turned or cropped grid isn't
+        // streamed here.
+        let Some(crate::decode::StreamableGrid {
+            item: primary_item,
+            grid,
+            config,
+            placement: upright,
+        }) = crate::decode::StreamableGrid::open(container, limits, false, true)?
+        else {
             return Ok(None);
-        }
-        if !primary_item.transforms.is_empty() {
-            return Ok(None);
-        }
-        let has_alpha = container
-            .auxiliary_of(primary_item.id, &crate::heif::ALPHA_URNS)
-            .is_some();
-        if has_alpha {
-            return Ok(None);
-        }
-
-        let grid = crate::decode::Grid::parse(container, &primary_item, limits)?;
-        let tile_config = grid
-            .first_tile
-            .hevc_config
-            .ok_or_else(|| at!(HeicError::InvalidData("Missing tile hvcC config")))?
-            .clone();
-        // Each tile is converted on its own exactly as the whole grid would be.
-        let upright = crate::decode::Placement::of(&primary_item, grid.width, grid.height, true)?;
-        if !upright.converts_exactly(&grid, tile_config.chroma_format) {
-            return Ok(None);
-        }
+        };
+        let tile_config = config.clone();
 
         // Negotiate 8-bit layout for grid tiles (no alpha, ≤8-bit)
         let available = available_descriptors(false, 8);

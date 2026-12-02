@@ -139,6 +139,37 @@ fn decode_tiles_parallel(
     })
 }
 
+/// Decodes a grid's tiles, `cols` to a row, on the pool a band of rows at a
+/// time, handing each to `put` in order with its index before the next band
+/// starts. A band refused for a limit is decoded again a row at a time, as
+/// one thread would, so the thread count never changes whether it fits.
+#[cfg(feature = "parallel")]
+fn decode_in_bands(
+    tile_data: &[Cow<'_, [u8]>],
+    cols: usize,
+    bands: &mut Bands,
+    config: &heif::HevcDecoderConfig,
+    max_threads: Option<usize>,
+    stop: &dyn Stop,
+    mut put: impl FnMut(usize, Frame) -> Result<()>,
+) -> Result<()> {
+    let rows = tile_data.len() / cols;
+    let mut first = 0;
+    while first < rows {
+        let (start, end) = (first * cols, (first + bands.rows).min(rows) * cols);
+        let band = &tile_data[start..end];
+        let tiles = match decode_tiles_parallel(band, config, max_threads, stop, &bands.limits) {
+            Err(e) if bands.narrow_after(&e) => continue,
+            tiles => tiles?,
+        };
+        for (k, tile) in tiles.into_iter().enumerate() {
+            put(start + k, tile)?;
+        }
+        first = end / cols;
+    }
+    Ok(())
+}
+
 /// Runs `f` on every item on the caller's rayon pool (the global one, unless
 /// it's called from another), with at most `max_threads` items at once.
 /// `max_threads` splits the items into that many runs rather than building a
@@ -517,6 +548,57 @@ impl<'c> Grid<'c> {
             tiles.push(container.get_item_data(id)?);
         }
         Ok(Metered::new(tiles, charge))
+    }
+}
+
+/// A primary grid whose tiles can be decoded and converted one at a time,
+/// which every streaming path checks for the same way.
+pub(crate) struct StreamableGrid<'c> {
+    pub(crate) item: heif::Item<'c>,
+    pub(crate) grid: Grid<'c>,
+    /// The tiles' HEVC configuration, the first tile's.
+    pub(crate) config: &'c heif::HevcDecoderConfig,
+    /// Where the grid's transforms take its samples.
+    pub(crate) placement: Placement,
+}
+
+impl<'c> StreamableGrid<'c> {
+    /// The container's primary image as a grid to stream, or `None` when it
+    /// can't be: it isn't a grid, has alpha, has tiles that aren't HEVC, has
+    /// subsampled chroma that won't line up tile by tile, or has transforms
+    /// when `transforms` is false. Its transforms apply as
+    /// `apply_orientation` says.
+    pub(crate) fn open(
+        container: &'c heif::HeifContainer<'_>,
+        limits: &Limits,
+        transforms: bool,
+        apply_orientation: bool,
+    ) -> Result<Option<Self>> {
+        let item = container
+            .primary_item()
+            .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
+        if item.item_type != ItemType::Grid
+            || (!transforms && !item.transforms.is_empty())
+            || container.auxiliary_of(item.id, &heif::ALPHA_URNS).is_some()
+        {
+            return Ok(None);
+        }
+        let grid = Grid::parse(container, &item, limits)?;
+        let Some(config) = grid.first_tile.hevc_config else {
+            return Ok(None);
+        };
+        let placement = Placement::of(&item, grid.width, grid.height, apply_orientation)?;
+        // Each tile is converted on its own exactly as the whole grid would
+        // be, so streaming gives `decode_grid`'s bytes, or isn't done.
+        if !placement.converts_exactly(&grid, config.chroma_format) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            item,
+            grid,
+            config,
+            placement,
+        }))
     }
 }
 
@@ -1556,12 +1638,14 @@ fn decode_grid(
 
     let output_bytes = crate::hevc::frame_bytes(grid.width, grid.height, chroma_format);
     // HEVC tiles decode in parallel, so as many rows as keep the pool busy.
-    #[cfg_attr(not(feature = "parallel"), allow(unused_mut))]
-    let mut bands = if first_tile.hevc_config.is_some() {
-        grid.bands(limits, output_bytes, max_threads)?
+    // Others decode one at a time.
+    let threads = if first_tile.hevc_config.is_some() {
+        max_threads
     } else {
-        grid.bands(limits, output_bytes, Some(1))?
+        Some(1)
     };
+    #[cfg_attr(not(feature = "parallel"), allow(unused_mut))]
+    let mut bands = grid.bands(limits, output_bytes, threads)?;
     let output_charge = limits.budget.charge(output_bytes)?;
     let mut output =
         crate::hevc::DecodedFrame::with_params(grid.width, grid.height, bit_depth, chroma_format)
@@ -1575,79 +1659,69 @@ fn decode_grid(
     } else {
         Metered::new(Vec::new(), Charge::NONE)
     };
-    let cols = grid.cols as usize;
-
-    // A band of rows of tiles at a time, blitted and dropped before the
-    // next, so the output and one band are the most held at once.
-    let rows = grid.rows as usize;
-    let mut first = 0;
-    while first < rows {
-        let span = first * cols..(first + bands.rows).min(rows) * cols;
-        first = span.end / cols;
-        let band_data = || &tile_data[span.clone()];
-        let tile_limits = &bands.limits;
-        let tiles: Vec<Frame> = match first_tile.hevc_config {
-            #[cfg(feature = "parallel")]
-            Some(config) => {
-                match decode_tiles_parallel(band_data(), config, max_threads, stop, tile_limits) {
-                    Err(e) if bands.narrow_after(&e) => {
-                        first = span.start / cols;
-                        continue;
-                    }
-                    tiles => tiles?,
-                }
+    // Each tile is blitted and dropped as soon as it's decoded, so the
+    // output and the tiles decoding at once are the most held.
+    let mut place = |tile_idx: usize, tile_frame: Frame| -> Result<()> {
+        if tile_idx == 0 {
+            output.full_range = tile_frame.full_range;
+            output.matrix_coeffs = tile_frame.matrix_coeffs;
+        }
+        blit_tile_to_grid(
+            &mut output,
+            &tile_frame,
+            tile_idx,
+            grid.cols,
+            grid.tile_width,
+            grid.tile_height,
+            grid.width,
+            grid.height,
+            chroma_format,
+        );
+        Ok(())
+    };
+    match first_tile.hevc_config {
+        #[cfg(feature = "parallel")]
+        Some(config) => decode_in_bands(
+            &tile_data,
+            grid.cols as usize,
+            &mut bands,
+            config,
+            max_threads,
+            stop,
+            &mut place,
+        )?,
+        #[cfg(not(feature = "parallel"))]
+        Some(config) => {
+            for (tile_idx, data) in tile_data.iter().enumerate() {
+                check_stop(stop)?;
+                let tile_frame = crate::backend::decode_one_tile(
+                    budget.backends,
+                    config,
+                    data,
+                    grid.tile_width,
+                    grid.tile_height,
+                    stop,
+                    &bands.limits,
+                )?;
+                place(tile_idx, tile_frame)?;
             }
-            #[cfg(not(feature = "parallel"))]
-            Some(config) => band_data()
-                .iter()
-                .map(|data| {
-                    check_stop(stop)?;
-                    crate::backend::decode_one_tile(
-                        budget.backends,
-                        config,
-                        data,
-                        grid.tile_width,
-                        grid.tile_height,
-                        stop,
-                        tile_limits,
-                    )
-                })
-                .collect::<Result<_>>()?,
-            None => grid.tile_ids[span.clone()]
-                .iter()
-                .map(|&tile_id| {
-                    check_stop(stop)?;
-                    let tile_item = container
-                        .get_item(tile_id)
-                        .ok_or_else(|| at!(HeicError::InvalidData("Missing grid tile")))?;
-                    decode_item(
-                        container,
-                        &tile_item,
-                        budget.deeper(),
-                        tile_limits,
-                        stop,
-                        max_threads,
-                    )
-                })
-                .collect::<Result<_>>()?,
-        };
-        for (k, tile_frame) in tiles.iter().enumerate() {
-            let tile_idx = span.start + k;
-            if tile_idx == 0 {
-                output.full_range = tile_frame.full_range;
-                output.matrix_coeffs = tile_frame.matrix_coeffs;
+        }
+        None => {
+            for (tile_idx, &tile_id) in grid.tile_ids.iter().enumerate() {
+                check_stop(stop)?;
+                let tile_item = container
+                    .get_item(tile_id)
+                    .ok_or_else(|| at!(HeicError::InvalidData("Missing grid tile")))?;
+                let tile_frame = decode_item(
+                    container,
+                    &tile_item,
+                    budget.deeper(),
+                    &bands.limits,
+                    stop,
+                    max_threads,
+                )?;
+                place(tile_idx, tile_frame)?;
             }
-            blit_tile_to_grid(
-                &mut output,
-                tile_frame,
-                tile_idx,
-                grid.cols,
-                grid.tile_width,
-                grid.tile_height,
-                grid.width,
-                grid.height,
-                chroma_format,
-            );
         }
     }
 
@@ -2015,36 +2089,17 @@ pub(crate) fn try_decode_grid_streaming(
     check_stop(stop)?;
 
     let container = heif::parse(data, stop)?;
-    let primary_item = container
-        .primary_item()
-        .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
-
-    // Eligibility: must be a grid with no alpha
-    if primary_item.item_type != ItemType::Grid {
+    let Some(StreamableGrid {
+        item: primary_item,
+        grid,
+        config: tile_config,
+        placement,
+    }) = StreamableGrid::open(&container, limits, true, apply_orientation)?
+    else {
         return Ok(None);
-    }
-    let has_alpha = container
-        .auxiliary_of(primary_item.id, &heif::ALPHA_URNS)
-        .is_some();
-    if has_alpha {
-        return Ok(None);
-    }
-
-    let grid = Grid::parse(&container, &primary_item, limits)?;
+    };
     let cols = grid.cols as usize;
     let (tile_width, tile_height) = (grid.tile_width, grid.tile_height);
-
-    // Streaming grid path only supports HEVC tiles
-    let tile_config = match grid.first_tile.hevc_config {
-        Some(config) => config,
-        None => return Ok(None),
-    };
-    let placement = Placement::of(&primary_item, grid.width, grid.height, apply_orientation)?;
-    // Each tile is converted on its own exactly as the whole grid would be,
-    // so every path gives `decode_grid`'s bytes, or the grid isn't streamed.
-    if !placement.converts_exactly(&grid, tile_config.chroma_format) {
-        return Ok(None);
-    }
 
     // Check output buffer size
     let bpp = layout.bytes_per_pixel();
@@ -2080,8 +2135,8 @@ pub(crate) fn try_decode_grid_streaming(
         GridOutput::Caller(buf) => buf,
         GridOutput::Own(slot) => {
             let charge = limits.budget.charge(required as u64)?;
-            let mut buf = crate::try_with_capacity(required)?;
-            buf.resize(required, 0);
+            let buf =
+                crate::alloc_hevc_zeroed::<u8>(required).map_err(|e| at!(HeicError::from(e)))?;
             slot.insert(Metered::new(buf, charge)).as_mut_slice()
         }
     };
@@ -2113,23 +2168,15 @@ pub(crate) fn try_decode_grid_streaming(
     };
 
     #[cfg(feature = "parallel")]
-    {
-        let mut first = 0;
-        while first < grid.rows as usize {
-            let start = first * cols;
-            let end = (first + bands.rows).min(grid.rows as usize) * cols;
-            let band = &tile_data_list[start..end];
-            let limits = &bands.limits;
-            let tiles = match decode_tiles_parallel(band, tile_config, max_threads, stop, limits) {
-                Err(e) if bands.narrow_after(&e) => continue,
-                tiles => tiles?,
-            };
-            for (k, tile) in tiles.into_iter().enumerate() {
-                put(start + k, tile)?;
-            }
-            first = end / cols;
-        }
-    }
+    decode_in_bands(
+        &tile_data_list,
+        cols,
+        &mut bands,
+        tile_config,
+        max_threads,
+        stop,
+        &mut put,
+    )?;
 
     #[cfg(not(feature = "parallel"))]
     {
@@ -2175,41 +2222,20 @@ pub(crate) fn try_decode_grid_to_sink(
     check_stop(stop)?;
 
     let container = heif::parse(data, stop)?;
-    let primary_item = container
-        .primary_item()
-        .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
-
-    // Eligibility: must be a grid with no transforms and no alpha
-    if primary_item.item_type != ItemType::Grid {
+    // Strips come out top to bottom, so a turned or cropped grid isn't
+    // streamed here.
+    let Some(StreamableGrid {
+        item: primary_item,
+        grid,
+        config: tile_config,
+        placement: upright,
+    }) = StreamableGrid::open(&container, limits, false, true)?
+    else {
         return Ok(None);
-    }
-    if !primary_item.transforms.is_empty() {
-        return Ok(None);
-    }
-
-    // Check for alpha auxiliary image
-    let has_alpha = container
-        .auxiliary_of(primary_item.id, &heif::ALPHA_URNS)
-        .is_some();
-    if has_alpha {
-        return Ok(None);
-    }
-
-    let grid = Grid::parse(&container, &primary_item, limits)?;
+    };
     let (rows, cols) = (grid.rows, grid.cols);
     let (output_width, output_height) = (grid.width, grid.height);
     let (tile_width, tile_height) = (grid.tile_width, grid.tile_height);
-
-    // Streaming grid path only supports HEVC tiles
-    let tile_config = match grid.first_tile.hevc_config {
-        Some(config) => config,
-        None => return Ok(None),
-    };
-    // Each tile is converted on its own exactly as the whole grid would be.
-    let upright = Placement::of(&primary_item, output_width, output_height, true)?;
-    if !upright.converts_exactly(&grid, tile_config.chroma_format) {
-        return Ok(None);
-    }
     let bpp = layout.bytes_per_pixel();
     // The strips are the sink's, so only the tile data is held alongside.
     let tile_limits = grid.tile_limits(limits, 0)?;
