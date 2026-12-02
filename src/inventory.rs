@@ -2206,7 +2206,7 @@ impl Model {
     /// order; for each kind of property the last one wins, except `clap`,
     /// `irot` and `imir`, which all apply in order.
     fn props_of(&mut self, c: &HeifContainer<'_>, id: u32, role: Role) {
-        let Some(assoc) = c.property_associations.iter().find(|a| a.item_id == id) else {
+        let Some(assoc) = c.association(id) else {
             return;
         };
         let mut slots: BTreeMap<Slot, Vec<usize>> = BTreeMap::new();
@@ -2450,7 +2450,7 @@ fn xmp_item_for(c: &HeifContainer<'_>, target: u32) -> Option<u32> {
         if r.reference_type != FourCC(*b"cdsc") || !r.to_item_ids.contains(&target) {
             continue;
         }
-        let Some(info) = c.item_infos.iter().find(|i| i.item_id == r.from_item_id) else {
+        let Some(info) = c.info(r.from_item_id) else {
             continue;
         };
         if is_xmp(info) && c.get_item_data(r.from_item_id).is_ok() {
@@ -2680,7 +2680,7 @@ fn ipma_items(c: &[u8], mut f: impl FnMut(u32)) {
 /// The winning `hvcC` of an item: the last `HevcConfig` of its first `ipma`
 /// entry (parser.rs `get_item`), as a property index.
 fn hvcc_prop(c: &HeifContainer<'_>, item: u32) -> Option<usize> {
-    let assoc = c.property_associations.iter().find(|a| a.item_id == item)?;
+    let assoc = c.association(item)?;
     assoc
         .properties
         .iter()
@@ -3203,12 +3203,7 @@ impl Walker<'_> {
                     item_use(id, info.map(|(_, i)| i))
                 };
                 let label = info.and_then(|(l, _)| l.clone()).or_else(|| {
-                    parsed.and_then(|(c, _)| {
-                        c.item_infos
-                            .iter()
-                            .find(|i| i.item_id == id)
-                            .map(|i| fourcc_str(&i.item_type.0))
-                    })
+                    parsed.and_then(|(c, _)| c.info(id).map(|i| fourcc_str(&i.item_type.0)))
                 });
                 let src = match loc.construction_method {
                     0 => Some(0..file_len),
@@ -3662,7 +3657,7 @@ impl Walker<'_> {
                 // takes Annex B or 4-byte lengths.
                 let cfg_item = m.hevc_cfg.get(&item).copied().unwrap_or(item);
                 let cfg = if cfg_item == item {
-                    info.hevc_config.clone()
+                    info.hevc_config
                 } else {
                     c.get_item(cfg_item).and_then(|t| t.hevc_config)
                 };

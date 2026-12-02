@@ -60,6 +60,52 @@ pub struct HeifContainer<'a> {
     mdat_offset: Option<usize>,
     /// Media data length
     mdat_length: Option<usize>,
+    /// Where each item's entries are in the lists above
+    index: Index,
+}
+
+/// Each entry of a list as its item id and position, sorted, so an item's
+/// entries are found by a binary search, in the order they're listed.
+#[derive(Debug, Default)]
+struct ById(Vec<(u32, u32)>);
+
+impl ById {
+    fn new<T>(list: &[T], id: impl Fn(&T) -> u32) -> Result<Self> {
+        let mut by_id = Vec::new();
+        by_id
+            .try_reserve_exact(list.len())
+            .map_err(|_| at!(HeicError::OutOfMemory))?;
+        by_id.extend(list.iter().zip(0..).map(|(entry, at)| (id(entry), at)));
+        by_id.sort_unstable();
+        Ok(Self(by_id))
+    }
+
+    fn find<'l, T>(&'l self, list: &'l [T], id: u32) -> impl Iterator<Item = &'l T> + 'l {
+        let start = self.0.partition_point(|&(entry, _)| entry < id);
+        self.0[start..]
+            .iter()
+            .take_while(move |&&(entry, _)| entry == id)
+            .filter_map(|&(_, at)| list.get(at as usize))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Index {
+    infos: ById,
+    locations: ById,
+    associations: ById,
+    references: ById,
+}
+
+impl Index {
+    fn new(c: &HeifContainer<'_>) -> Result<Self> {
+        Ok(Self {
+            infos: ById::new(&c.item_infos, |i| i.item_id)?,
+            locations: ById::new(&c.item_locations, |l| l.item_id)?,
+            associations: ById::new(&c.property_associations, |a| a.item_id)?,
+            references: ById::new(&c.item_references, |r| r.from_item_id)?,
+        })
+    }
 }
 
 /// Item type enumeration
@@ -114,25 +160,25 @@ impl From<FourCC> for ItemType {
     }
 }
 
-/// Parsed item with resolved properties
+/// Parsed item with resolved properties, borrowed from its container
 #[derive(Debug)]
-pub struct Item {
+pub struct Item<'c> {
     /// Item ID
     pub id: u32,
     /// Item type
     pub item_type: ItemType,
     /// Item name
-    pub name: String,
+    pub name: &'c str,
     /// Image dimensions (if available)
     pub dimensions: Option<(u32, u32)>,
     /// HEVC config (if available)
-    pub hevc_config: Option<HevcDecoderConfig>,
+    pub hevc_config: Option<&'c HevcDecoderConfig>,
     /// AV1 config (if available)
-    pub av1_config: Option<Av1DecoderConfig>,
+    pub av1_config: Option<&'c Av1DecoderConfig>,
     /// Uncompressed codec config (if available)
-    pub uncompressed_config: Option<UncompressedConfig>,
+    pub uncompressed_config: Option<&'c UncompressedConfig>,
     /// Generic compression config (if available)
-    pub compression_config: Option<CompressionConfig>,
+    pub compression_config: Option<&'c CompressionConfig>,
     /// Clean aperture crop (if available)
     pub clean_aperture: Option<CleanAperture>,
     /// Image rotation (if available)
@@ -143,10 +189,10 @@ pub struct Item {
     /// HEIF spec requires these be applied in listing order.
     pub transforms: Vec<Transform>,
     /// Color info from colr box (nclx or ICC)
-    pub color_info: Option<ColorInfo>,
+    pub color_info: Option<&'c ColorInfo>,
     /// Auxiliary type property (from auxC box), containing the URN string
     /// and optional subtype data (e.g., depth representation info).
-    pub auxiliary_type_property: Option<super::boxes::AuxiliaryTypeProperty>,
+    pub auxiliary_type_property: Option<&'c super::boxes::AuxiliaryTypeProperty>,
     /// Content Light Level Information (from cLLi box).
     pub content_light_level: Option<super::boxes::ContentLightLevelBox>,
     /// Mastering Display Colour Volume (from mDCv box).
@@ -172,10 +218,27 @@ impl<'a> HeifContainer<'a> {
         })
     }
 
+    pub(crate) fn info(&self, item_id: u32) -> Option<&ItemInfo> {
+        self.index.infos.find(&self.item_infos, item_id).next()
+    }
+
+    fn location(&self, item_id: u32) -> Result<&ItemLocation> {
+        self.index
+            .locations
+            .find(&self.item_locations, item_id)
+            .next()
+            .ok_or_else(|| at!(HeicError::InvalidData("item not found in iloc")))
+    }
+
+    pub(crate) fn association(&self, item_id: u32) -> Option<&PropertyAssociation> {
+        self.index
+            .associations
+            .find(&self.property_associations, item_id)
+            .next()
+    }
+
     fn item_colr(&self, item_id: u32) -> impl Iterator<Item = &ColorInfo> + '_ {
-        self.property_associations
-            .iter()
-            .find(|a| a.item_id == item_id)
+        self.association(item_id)
             .into_iter()
             .flat_map(|a| a.properties.iter())
             .filter_map(|&(idx, _)| {
@@ -190,28 +253,23 @@ impl<'a> HeifContainer<'a> {
     }
 
     /// Get the primary item
-    pub fn primary_item(&self) -> Option<Item> {
+    pub fn primary_item(&self) -> Option<Item<'_>> {
         self.get_item(self.primary_item_id)
     }
 
     /// Iterate every item declared in `iinf`, materialised through
     /// [`get_item`](Self::get_item). Useful for callers that need to scan
     /// for items by type (e.g. locating `tmap` derived items).
-    pub fn items(&self) -> impl Iterator<Item = Item> + '_ {
+    pub fn items(&self) -> impl Iterator<Item = Item<'_>> + '_ {
         self.item_infos
             .iter()
             .filter_map(|i| self.get_item(i.item_id))
     }
 
     /// Get an item by ID
-    pub fn get_item(&self, item_id: u32) -> Option<Item> {
-        let info = self.item_infos.iter().find(|i| i.item_id == item_id)?;
-
-        // Find property associations for this item
-        let assoc = self
-            .property_associations
-            .iter()
-            .find(|a| a.item_id == item_id);
+    pub fn get_item(&self, item_id: u32) -> Option<Item<'_>> {
+        let info = self.info(item_id)?;
+        let assoc = self.association(item_id);
 
         let mut dimensions = None;
         let mut hevc_config = None;
@@ -239,16 +297,16 @@ impl<'a> HeifContainer<'a> {
                             dimensions = Some((ext.width, ext.height));
                         }
                         ItemProperty::HevcConfig(config) => {
-                            hevc_config = Some(config.clone());
+                            hevc_config = Some(config);
                         }
                         ItemProperty::Av1Config(config) => {
-                            av1_config = Some(config.clone());
+                            av1_config = Some(config);
                         }
                         ItemProperty::UncompressedConfig(config) => {
-                            uncompressed_config = Some(config.clone());
+                            uncompressed_config = Some(config);
                         }
                         ItemProperty::CompressionConfig(config) => {
-                            compression_config = Some(config.clone());
+                            compression_config = Some(config);
                         }
                         ItemProperty::CleanAperture(clap) => {
                             clean_aperture = Some(*clap);
@@ -263,10 +321,10 @@ impl<'a> HeifContainer<'a> {
                             transforms.push(Transform::Mirror(*m));
                         }
                         ItemProperty::ColorInfo(ci) => {
-                            color_info = Some(ci.clone());
+                            color_info = Some(ci);
                         }
                         ItemProperty::AuxiliaryType(atp) => {
-                            auxiliary_type_property = Some(atp.clone());
+                            auxiliary_type_property = Some(atp);
                         }
                         ItemProperty::ContentLightLevel(clli) => {
                             content_light_level = Some(*clli);
@@ -283,7 +341,7 @@ impl<'a> HeifContainer<'a> {
         Some(Item {
             id: item_id,
             item_type: info.item_type.into(),
-            name: info.item_name.clone(),
+            name: &info.item_name,
             dimensions,
             hevc_config,
             av1_config,
@@ -303,10 +361,7 @@ impl<'a> HeifContainer<'a> {
     /// How many bytes [`Self::get_item_data`] would return for an item, from
     /// its extents, without reading or copying them.
     pub(crate) fn item_data_len(&self, item_id: u32) -> Result<u64> {
-        self.item_locations
-            .iter()
-            .find(|l| l.item_id == item_id)
-            .ok_or_else(|| at!(HeicError::InvalidData("item not found in iloc")))?
+        self.location(item_id)?
             .extents
             .iter()
             .try_fold(0u64, |total, &(_, len)| total.checked_add(len))
@@ -316,11 +371,7 @@ impl<'a> HeifContainer<'a> {
     /// How many bytes [`Self::get_item_data`] copies for an item: none when
     /// it's in one extent and is borrowed, or all of it when it's in more.
     pub(crate) fn item_data_copy_len(&self, item_id: u32) -> Result<u64> {
-        let extents = self
-            .item_locations
-            .iter()
-            .find(|l| l.item_id == item_id)
-            .map_or(0, |l| l.extents.len());
+        let extents = self.location(item_id).map_or(0, |l| l.extents.len());
         if extents > 1 {
             self.item_data_len(item_id)
         } else {
@@ -338,11 +389,7 @@ impl<'a> HeifContainer<'a> {
     /// Returns `Cow::Borrowed` for single-extent items (zero-copy),
     /// and `Cow::Owned` for multi-extent items (concatenated).
     pub fn get_item_data(&self, item_id: u32) -> Result<Cow<'a, [u8]>> {
-        let loc = self
-            .item_locations
-            .iter()
-            .find(|l| l.item_id == item_id)
-            .ok_or_else(|| at!(HeicError::InvalidData("item not found in iloc")))?;
+        let loc = self.location(item_id)?;
 
         if loc.extents.is_empty() {
             return Err(at!(HeicError::InvalidData("item has no extents")));
@@ -432,7 +479,7 @@ impl<'a> HeifContainer<'a> {
             .filter(|r| r.reference_type == FourCC::AUXL && r.to_item_ids.contains(&target_item_id))
             .filter_map(|r| {
                 let item = self.get_item(r.from_item_id)?;
-                if let Some(ref atp) = item.auxiliary_type_property
+                if let Some(atp) = item.auxiliary_type_property
                     && atp.aux_type.starts_with(aux_type_prefix)
                 {
                     return Some(r.from_item_id);
@@ -444,9 +491,10 @@ impl<'a> HeifContainer<'a> {
 
     /// Get item references of a given type from a source item
     pub fn get_item_references(&self, from_item_id: u32, ref_type: FourCC) -> Vec<u32> {
-        self.item_references
-            .iter()
-            .filter(|r| r.from_item_id == from_item_id && r.reference_type == ref_type)
+        self.index
+            .references
+            .find(&self.item_references, from_item_id)
+            .filter(|r| r.reference_type == ref_type)
             .flat_map(|r| r.to_item_ids.iter().copied())
             .collect()
     }
@@ -496,7 +544,7 @@ impl<'a> HeifContainer<'a> {
                 continue;
             }
             // r.from_item_id is the metadata item describing target_item_id
-            let Some(info) = self.item_infos.iter().find(|i| i.item_id == r.from_item_id) else {
+            let Some(info) = self.info(r.from_item_id) else {
                 continue;
             };
             if info.item_type != FourCC(*b"mime") {
@@ -556,6 +604,7 @@ pub(crate) fn parse_traced<'a>(
         idat_data: None,
         mdat_offset: None,
         mdat_length: None,
+        index: Index::default(),
     };
 
     // Track whether we found a meta box (still image) or moov box (image sequence)
@@ -596,6 +645,7 @@ pub(crate) fn parse_traced<'a>(
         parse_moov(moov, data, &mut container, stop)?;
     }
 
+    container.index = Index::new(&container)?;
     Ok(container)
 }
 
@@ -885,6 +935,7 @@ pub(crate) fn iloc_entries(iloc: &Box<'_>, stop: &dyn Stop) -> Result<(Vec<ItemL
         idat_data: None,
         mdat_offset: None,
         mdat_length: None,
+        index: Index::default(),
     };
     let read = parse_iloc(iloc, &mut scratch, stop)?;
     Ok((scratch.item_locations, read))
@@ -2821,7 +2872,7 @@ mod colr_tests {
 
     fn container(properties: Vec<ItemProperty>) -> HeifContainer<'static> {
         let n = properties.len() as u16;
-        HeifContainer {
+        let mut c = HeifContainer {
             data: &[],
             brand: FourCC(*b"heic"),
             compatible_brands: Vec::new(),
@@ -2837,7 +2888,10 @@ mod colr_tests {
             idat_data: None,
             mdat_offset: None,
             mdat_length: None,
-        }
+            index: Index::default(),
+        };
+        c.index = Index::new(&c).unwrap();
+        c
     }
 
     const NCLX: ColorInfo = ColorInfo::Nclx {

@@ -19,10 +19,12 @@ struct Counting;
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 fn grew(size: usize) {
     let now = CURRENT.fetch_add(size, Relaxed) + size;
     PEAK.fetch_max(now, Relaxed);
+    TOTAL.fetch_add(size, Relaxed);
 }
 
 // SAFETY: forwards every call to `System` unchanged and only counts sizes.
@@ -72,6 +74,13 @@ fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
     PEAK.store(base, Relaxed);
     let out = f();
     (out, PEAK.load(Relaxed).saturating_sub(base))
+}
+
+/// What `f` returned, and everything it allocated, freed again or not.
+fn total<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = TOTAL.load(Relaxed);
+    let out = f();
+    (out, TOTAL.load(Relaxed) - before)
 }
 
 const MIB: usize = 1 << 20;
@@ -128,6 +137,12 @@ fn hvcc(c: &HevcDecoderConfig, nals: &[Vec<u8>]) -> Vec<u8> {
         p.extend_from_slice(n);
     }
     bx(b"hvcC", &p)
+}
+
+fn colr_icc(icc: &[u8]) -> Vec<u8> {
+    let mut p = b"prof".to_vec();
+    p.extend_from_slice(icc);
+    bx(b"colr", &p)
 }
 
 fn grid_descriptor(rows: u32, cols: u32, w: u32, h: u32) -> Vec<u8> {
@@ -239,12 +254,14 @@ impl Heif {
 
         let mut iref = Vec::new();
         for (typ, from, to) in &self.refs {
-            let mut p = from.to_be_bytes().to_vec();
-            p.extend_from_slice(&(to.len() as u16).to_be_bytes());
-            for t in to {
-                p.extend_from_slice(&t.to_be_bytes());
+            for chunk in to.chunks(4096) {
+                let mut p = from.to_be_bytes().to_vec();
+                p.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+                for t in chunk {
+                    p.extend_from_slice(&t.to_be_bytes());
+                }
+                iref.extend(bx(typ, &p));
             }
-            iref.extend(bx(typ, &p));
         }
         let iref = full(b"iref", 0, 0, &iref);
 
@@ -442,7 +459,7 @@ impl Tile {
         assert_eq!(item.item_type, ItemType::Hvc1);
         let (width, height) = item.dimensions.unwrap();
         Self {
-            config: item.hevc_config.unwrap(),
+            config: item.hevc_config.unwrap().clone(),
             data: c.get_item_data(item.id).unwrap().into_owned(),
             width,
             height,
@@ -1165,4 +1182,94 @@ fn size_limits_apply_to_the_cropped_picture() {
         let (out, _) = decode_by(path, EXAMPLE, &limits);
         assert_eq!(out, "Ok", "through {path}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Looking items up
+// ---------------------------------------------------------------------------
+
+/// A grid of `n` one-byte tiles with no parameter sets, so its decode does
+/// little but look each tile up before it fails.
+fn many_tiles(t: &Tile, n: u16) -> Vec<u8> {
+    let cols = 256.min(n);
+    let rows = n / cols;
+    let mut f = Heif {
+        primary: 1,
+        ..Default::default()
+    };
+    let config = f.prop(hvcc(&t.config, &[]));
+    let size = f.prop(ispe(1, 1));
+    let (w, h) = (u32::from(cols), u32::from(rows));
+    let grid_size = f.prop(ispe(w, h));
+    let desc = f.blob(grid_descriptor(h, w, w, h));
+    f.item(1, b"grid", vec![desc], vec![grid_size]);
+    let byte = f.blob(vec![0]);
+    let ids: Vec<u16> = (2..2 + n).collect();
+    for &id in &ids {
+        let props = if id == 2 { vec![config, size] } else { vec![] };
+        f.item(id, b"hvc1", vec![byte], props);
+    }
+    f.refs.push((*b"dimg", 1, ids));
+    f.build()
+}
+
+/// Each tile of a grid of 32,768 is looked up about as fast as each of a
+/// grid of 4,096, rather than eight times slower.
+#[test]
+fn item_lookups_take_as_long_however_many_items_there_are() {
+    let _s = serial();
+    let t = Tile::new();
+    let time = |n: u16| {
+        let file = many_tiles(&t, n);
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let out = decode_into(&file, &Limits::default(), 256, u32::from(n) / 256);
+                assert!(out.is_err());
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (few, many) = (time(4096), time(32768));
+    assert!(
+        many < few * 24,
+        "4,096 tiles took {few:?} and 32,768 took {many:?}"
+    );
+}
+
+/// 64 auxiliary items of a kind heic ignores, sharing one 4 MiB colour
+/// profile, don't each get a copy of it.
+#[test]
+fn item_lookups_borrow_their_properties() {
+    let _s = serial();
+    let t = Tile::new();
+    let with_aux = |n: u16| {
+        let mut f = Heif {
+            primary: 1,
+            ..Default::default()
+        };
+        let config = f.prop(hvcc(&t.config, &t.nals()));
+        let size = f.prop(ispe(t.width, t.height));
+        let data = f.blob(t.data.clone());
+        f.item(1, b"hvc1", vec![data], vec![config, size]);
+        let profile = f.prop(colr_icc(&vec![0x55; 4 * MIB]));
+        let kind = f.prop(auxc("urn:example:not-alpha"));
+        for id in 2..2 + n {
+            f.item(id, b"hvc1", vec![data], vec![profile, kind]);
+            f.refs.push((*b"auxl", id, vec![1]));
+        }
+        f.build()
+    };
+    let decode = |file: &[u8]| {
+        let (out, used) = total(|| decode_into(file, &Limits::default(), t.width, t.height));
+        assert!(out.is_ok());
+        used
+    };
+    let (one, many) = (decode(&with_aux(1)), decode(&with_aux(64)));
+    assert!(
+        many <= one + MIB,
+        "63 more items sharing a 4 MiB profile allocated {} more",
+        mib(many.saturating_sub(one))
+    );
 }

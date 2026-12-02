@@ -14,7 +14,7 @@ fn main() {
     let item = container.primary_item().expect("no primary item");
     eprintln!("Primary item: id={}, type={:?}", item.id, item.item_type);
 
-    let config = item.hevc_config.as_ref().expect("no hvcC config");
+    let config = item.hevc_config.expect("no hvcC config");
 
     // Get image data
     let image_data = container.get_item_data(item.id).expect("no image data");

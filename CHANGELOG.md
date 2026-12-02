@@ -22,6 +22,10 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 - ICC is now the color authority when a `prof` box and `nclx` are both present, matching zenavif and every color-managed reader measured. `nclx` stays available for the matrix and range.
 
+### Changed
+
+- HEIF item lookups find an item's info, location, property associations and references by id through an index built when the container is parsed, instead of scanning every list, and return properties borrowed from the container instead of copies. `heif::Item` is now `Item<'c>`, with its name, codec configs, colour info and `auxC` borrowed. A grid of 65,280 one-byte tiles is refused in 10 ms rather than 2.07 s, and 64 auxiliary items sharing a 4 MiB ICC profile no longer copy it on every lookup (520 MiB in all). Single-image decodes are unchanged, `probe` is 11% faster, and `extract_exif` is about 0.1 µs slower from building the index. Tests: `item_lookups_take_as_long_however_many_items_there_are`, `item_lookups_borrow_their_properties`.
+
 ### Dependency compatibility
 
 - Admit archmage/magetypes 0.9.31-beta.1 in the current-main tool graph while retaining compatible stable requirements (`a33fa848`). Strict library lint and the std/backend-rust library suites pass (84 and 25 tests).

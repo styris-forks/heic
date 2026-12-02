@@ -1388,7 +1388,6 @@ impl HeicStreamDecoder {
         let tile_config = grid
             .first_tile
             .hevc_config
-            .as_ref()
             .ok_or_else(|| at!(HeicError::InvalidData("Missing tile hvcC config")))?
             .clone();
 

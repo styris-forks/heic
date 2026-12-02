@@ -254,13 +254,13 @@ pub(crate) fn check_output(
 
 /// A grid item's layout, read with the checks every way of decoding a grid
 /// shares.
-pub(crate) struct Grid {
+pub(crate) struct Grid<'c> {
     pub(crate) rows: u32,
     pub(crate) cols: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) tile_ids: Vec<u32>,
-    pub(crate) first_tile: heif::Item,
+    pub(crate) first_tile: heif::Item<'c>,
     pub(crate) tile_width: u32,
     pub(crate) tile_height: u32,
     /// The data of every tile listing together, which the grid holds while
@@ -271,9 +271,9 @@ pub(crate) struct Grid {
     copied_bytes: u64,
 }
 
-impl Grid {
+impl<'c> Grid<'c> {
     pub(crate) fn parse(
-        container: &heif::HeifContainer<'_>,
+        container: &'c heif::HeifContainer<'_>,
         item: &heif::Item,
         limits: &Limits,
     ) -> Result<Self> {
@@ -355,7 +355,6 @@ impl Grid {
         if let Some(bytes) = self
             .first_tile
             .hevc_config
-            .as_ref()
             .and_then(crate::hevc::config_decode_bytes)
         {
             tile_limits.check_memory(bytes)?;
@@ -502,7 +501,7 @@ fn decode_item(
                 limits.check_dimensions(w, h)?;
             }
             let image_data = item_data(container, item.id, limits)?;
-            if let Some(ref config) = item.hevc_config {
+            if let Some(config) = item.hevc_config {
                 let (w, h) = item.dimensions.unwrap_or((0, 0));
                 crate::backend::decode_one_tile(
                     budget.backends,
@@ -813,9 +812,9 @@ fn decode_iovl(
         .get_item(tile_ids[0])
         .ok_or_else(|| at!(HeicError::InvalidData("Missing overlay tile item")))?;
 
-    let (bit_depth, chroma_format) = if let Some(ref config) = first_tile_item.hevc_config {
+    let (bit_depth, chroma_format) = if let Some(config) = first_tile_item.hevc_config {
         (config.bit_depth_luma_minus8 + 8, config.chroma_format)
-    } else if let Some(ref config) = first_tile_item.av1_config {
+    } else if let Some(config) = first_tile_item.av1_config {
         (config.bit_depth(), config.chroma_format())
     } else {
         // Default to 8-bit 4:2:0 for unknown codecs
@@ -1009,7 +1008,6 @@ fn decode_av1_item(
 
     let config = item
         .av1_config
-        .as_ref()
         .ok_or_else(|| at!(HeicError::InvalidData("AV1 item has no av1C config")))?;
 
     // Build combined OBU data: config_obus + image_data
@@ -1197,7 +1195,6 @@ fn decode_unci_item(
 ) -> Result<Frame> {
     let unc_config = item
         .uncompressed_config
-        .as_ref()
         .ok_or_else(|| at!(HeicError::InvalidData("unci item has no uncC config")))?;
 
     let (width, height) = item
@@ -1263,34 +1260,34 @@ fn decode_unci_item(
     check_stop(stop)?;
 
     // Decompress if compression config is present
-    let pixel_data: alloc::borrow::Cow<'_, [u8]> =
-        if let Some(ref cmp_config) = item.compression_config {
-            // Full decompressed `unci` surface (size bounded above by
-            // min(512 MiB, max_memory_bytes)). Untrusted, so default fallible.
-            let mut decompressed: Vec<u8> =
-                crate::alloc_util::alloc_zeroed(limits.alloc_pref, true, expected_size)?;
+    let pixel_data: alloc::borrow::Cow<'_, [u8]> = if let Some(cmp_config) = item.compression_config
+    {
+        // Full decompressed `unci` surface (size bounded above by
+        // min(512 MiB, max_memory_bytes)). Untrusted, so default fallible.
+        let mut decompressed: Vec<u8> =
+            crate::alloc_util::alloc_zeroed(limits.alloc_pref, true, expected_size)?;
 
-            let mut decompressor = zenflate::Decompressor::new();
-            let result = match &cmp_config.compression_type.0 {
-                b"defl" => decompressor
-                    .deflate_decompress(image_data, &mut decompressed, stop)
-                    .map_err(|_| at!(HeicError::InvalidData("unci deflate decompression failed"))),
-                b"zlib" => decompressor
-                    .zlib_decompress(image_data, &mut decompressed, stop)
-                    .map_err(|_| at!(HeicError::InvalidData("unci zlib decompression failed"))),
-                _ => {
-                    return Err(at!(HeicError::UnsupportedCodec(
-                        "unci compression type not supported (only deflate and zlib)"
-                    )));
-                }
-            }?;
+        let mut decompressor = zenflate::Decompressor::new();
+        let result = match &cmp_config.compression_type.0 {
+            b"defl" => decompressor
+                .deflate_decompress(image_data, &mut decompressed, stop)
+                .map_err(|_| at!(HeicError::InvalidData("unci deflate decompression failed"))),
+            b"zlib" => decompressor
+                .zlib_decompress(image_data, &mut decompressed, stop)
+                .map_err(|_| at!(HeicError::InvalidData("unci zlib decompression failed"))),
+            _ => {
+                return Err(at!(HeicError::UnsupportedCodec(
+                    "unci compression type not supported (only deflate and zlib)"
+                )));
+            }
+        }?;
 
-            decompressed.truncate(result.output_written);
-            alloc::borrow::Cow::Owned(decompressed)
-        } else {
-            // No compression — use raw data
-            alloc::borrow::Cow::Borrowed(image_data)
-        };
+        decompressed.truncate(result.output_written);
+        alloc::borrow::Cow::Owned(decompressed)
+    } else {
+        // No compression — use raw data
+        alloc::borrow::Cow::Borrowed(image_data)
+    };
 
     if pixel_data.len() < expected_size {
         return Err(at!(HeicError::InvalidData(
@@ -1422,15 +1419,14 @@ fn decode_grid(
     let first_tile = &grid.first_tile;
 
     // Determine bit depth and chroma format from the tile's codec config
-    let (bit_depth, chroma_format) = if let Some(ref config) = first_tile.hevc_config {
+    let (bit_depth, chroma_format) = if let Some(config) = first_tile.hevc_config {
         (config.bit_depth_luma_minus8 + 8, config.chroma_format)
-    } else if let Some(ref config) = first_tile.av1_config {
+    } else if let Some(config) = first_tile.av1_config {
         (config.bit_depth(), config.chroma_format())
     } else if first_tile.uncompressed_config.is_some() {
         // unci tiles: assume 8-bit RGB (chroma_format 3 = 4:4:4)
         let bd = first_tile
             .uncompressed_config
-            .as_ref()
             .and_then(|c| c.components.first())
             .map(|c| c.component_bit_depth_minus_one + 1)
             .unwrap_or(8);
@@ -1462,7 +1458,7 @@ fn decode_grid(
     // the output and one row are the most held at once.
     for row in 0..grid.rows as usize {
         let row_data = || &tile_data[row * cols..(row + 1) * cols];
-        let tiles: Vec<Frame> = match first_tile.hevc_config.as_ref() {
+        let tiles: Vec<Frame> = match first_tile.hevc_config {
             #[cfg(feature = "parallel")]
             Some(config) => {
                 decode_tiles_parallel(row_data(), config, max_threads, stop, &tile_limits)?
@@ -1673,7 +1669,7 @@ pub(crate) fn try_decode_grid_streaming(
     }
 
     // Streaming grid path only supports HEVC tiles
-    let tile_config = match grid.first_tile.hevc_config.as_ref() {
+    let tile_config = match grid.first_tile.hevc_config {
         Some(config) => config,
         None => return Ok(None),
     };
@@ -1837,7 +1833,7 @@ pub(crate) fn try_decode_grid_to_sink(
     let (tile_width, tile_height) = (grid.tile_width, grid.tile_height);
 
     // Streaming grid path only supports HEVC tiles
-    let tile_config = match grid.first_tile.hevc_config.as_ref() {
+    let tile_config = match grid.first_tile.hevc_config {
         Some(config) => config,
         None => return Ok(None),
     };
@@ -2098,7 +2094,7 @@ fn decode_alpha_plane(
 
     // Multi-codec dispatch: try HEVC first, then AV1 (`decode_av1_alpha` is
     // `None` for a non-AV1 item, and always `None` without the `av1` feature).
-    let alpha_frame = match alpha_item.hevc_config.as_ref() {
+    let alpha_frame = match alpha_item.hevc_config {
         Some(config) => {
             let (w, h) = alpha_item.dimensions.unwrap_or((0, 0));
             crate::backend::decode_one_tile(backends, config, &alpha_data, w, h, stop, limits)
@@ -2577,7 +2573,6 @@ pub(crate) fn decode_depth(
     // Parse depth representation info from auxC subtype data
     let depth_info = depth_item
         .auxiliary_type_property
-        .as_ref()
         .map(|atp| {
             let _ = AuxiliaryImageType::from_urn(&atp.aux_type); // validates it's depth
             parse_depth_representation_info(&atp.subtype_data)
@@ -2848,7 +2843,7 @@ mod tests {
 
         let container = heif::parse(example, &Unstoppable).unwrap();
         let item = container.primary_item().unwrap();
-        let config = item.hevc_config.as_ref().unwrap();
+        let config = item.hevc_config.unwrap();
         let data = container.get_item_data(item.id).unwrap();
         let parsed = crate::hevc::config_parsed_bytes(config, &data);
         // Each escape's position is 8 bytes of the parse and 4 of a slice.

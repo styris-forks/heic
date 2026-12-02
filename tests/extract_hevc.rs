@@ -19,7 +19,7 @@ fn extract_annexb() {
     let container = heif::parse(&data, &heic::Unstoppable).expect("Failed to parse container");
 
     let item = container.primary_item().expect("No primary item");
-    let config = item.hevc_config.as_ref().expect("No HEVC config");
+    let config = item.hevc_config.expect("No HEVC config");
     let image_data = container.get_item_data(item.id).expect("No image data");
     let length_size = (config.length_size_minus_one + 1) as usize;
 

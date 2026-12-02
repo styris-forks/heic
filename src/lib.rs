@@ -731,7 +731,7 @@ impl ImageInfo {
         let icc_profile = container.item_icc(primary_item.id).map(<[u8]>::to_vec);
 
         // Try to get info from HEVC config (fast path for direct HEVC items)
-        if let Some(ref config) = primary_item.hevc_config
+        if let Some(config) = primary_item.hevc_config
             && let Ok(hevc_info) = hevc::get_info_from_config(config)
         {
             let bit_depth = config.bit_depth_luma_minus8 + 8;
@@ -765,7 +765,7 @@ impl ImageInfo {
 
         // For grid/iden/iovl/av01/unci and other non-hvc1: get dimensions from ispe,
         // bit depth from first tile's codec config or from the item's own config.
-        if let Some(ref config) = primary_item.av1_config
+        if let Some(config) = primary_item.av1_config
             && let Some((w, h)) = primary_item.dimensions
         {
             let bit_depth = config.bit_depth();
@@ -798,7 +798,6 @@ impl ImageInfo {
         {
             let bit_depth = primary_item
                 .uncompressed_config
-                .as_ref()
                 .and_then(|c| c.components.first())
                 .map(|c| c.component_bit_depth_minus_one + 1)
                 .unwrap_or(8);
@@ -837,11 +836,11 @@ impl ImageInfo {
                     && let Some(&tile_id) = r.to_item_ids.first()
                     && let Some(tile) = container.get_item(tile_id)
                 {
-                    if let Some(ref config) = tile.hevc_config {
+                    if let Some(config) = tile.hevc_config {
                         bit_depth = config.bit_depth_luma_minus8 + 8;
                         chroma_format = config.chroma_format;
                         break;
-                    } else if let Some(ref config) = tile.av1_config {
+                    } else if let Some(config) = tile.av1_config {
                         bit_depth = config.bit_depth();
                         chroma_format = config.chroma_format();
                         break;

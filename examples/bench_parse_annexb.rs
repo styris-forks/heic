@@ -20,7 +20,7 @@ fn main() {
         let Some(item) = container.get_item(info.item_id) else {
             continue;
         };
-        if let Some(cfg) = item.hevc_config.as_ref() {
+        if let Some(cfg) = item.hevc_config {
             let data = container.get_item_data(item.id).expect("item data");
             config = Some(cfg.clone());
             image_data_vec = data.into_owned();

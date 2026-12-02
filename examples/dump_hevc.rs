@@ -11,7 +11,7 @@ fn main() {
     let primary_id = container.primary_item_id;
     let item = container.primary_item().expect("no primary item");
 
-    let config = item.hevc_config.as_ref().expect("no hvcC config");
+    let config = item.hevc_config.expect("no hvcC config");
     let image_data = container.get_item_data(primary_id).expect("no image data");
 
     eprintln!("Config NAL units: {}", config.nal_units.len());

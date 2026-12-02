@@ -241,10 +241,7 @@ fn main() {
                         aid,
                         aux_item.item_type,
                         aux_item.dimensions,
-                        aux_item
-                            .auxiliary_type_property
-                            .as_ref()
-                            .map(|p| &p.aux_type)
+                        aux_item.auxiliary_type_property.map(|p| &p.aux_type)
                     );
                 }
             }
@@ -262,10 +259,7 @@ fn main() {
                         gid,
                         gm_item.item_type,
                         gm_item.dimensions,
-                        gm_item
-                            .auxiliary_type_property
-                            .as_ref()
-                            .map(|p| &p.aux_type)
+                        gm_item.auxiliary_type_property.map(|p| &p.aux_type)
                     );
                 }
             }
