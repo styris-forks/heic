@@ -48,6 +48,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ### Changed
 
+- A rotated or mirrored grid streams each tile's pixels into the output a row of the output at a time, with a fixed step through the tile's own small buffer, and copies each pixel as a few moves rather than a call per pixel. Each pixel's place was worked out on its own and the writes went down the output's columns, so turning an iPhone 12 Pro portrait (3024×4032, 48 tiles) cost about 40 ms of a 141 ms `decode_into`. It now costs about 20 ms, 123 ms in all, and the second sample went from 134 to 114 ms. Output is unchanged.
+
 - `tests/concurrency.rs` checks that decodes running at once give the bytes they give alone: 16 threads decoding at once under a limit that fits one decode, decodes started inside a caller's rayon pool of one, two and four threads, and decodes after one whose `Stop` panicked on a pool thread mid-grid. A watchdog fails a decode that takes over two minutes, so a deadlock fails rather than hangs. It also checks that the types callers share between threads are `Send` and `Sync`. Nothing in it needed fixing. `rayon` is a dev-dependency for it.
 
 - Two fuzz targets cover what the others didn't reach. `fuzz_decode_paths` takes a flag byte that picks `decode`, `decode_into`, `decode_rows`, `decode_yuv`, the optional parts (gain map, depth, thumbnail, mattes, auxiliary images) or metadata extraction, with the layout and whether orientation applies, under tight limits. `fuzz_hevc_video` feeds raw streams to `VideoDecoder`, whose inter prediction and picture buffer HEIC stills never reach.

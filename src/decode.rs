@@ -1691,17 +1691,6 @@ impl Placement {
             ..*self
         }
     }
-
-    /// Where grid sample `(gx, gy)` lands in the output, unless it's
-    /// cropped away.
-    fn place(&self, gx: u32, gy: u32) -> Option<(u32, u32)> {
-        let at = |c: [i64; 3]| c[0] * i64::from(gx) + c[1] * i64::from(gy) + c[2];
-        let (x, y) = (
-            u32::try_from(at(self.x)).ok()?,
-            u32::try_from(at(self.y)).ok()?,
-        );
-        (x < self.width && y < self.height).then_some((x, y))
-    }
 }
 
 /// The colour and depth [`decode_grid`] converts a whole grid with, for its
@@ -1792,17 +1781,56 @@ pub(crate) fn place_tile(
     let mut pixels: Vec<u8> = crate::try_with_capacity(len)?;
     pixels.resize(len, 0);
     write_layout(tile, layout, &mut pixels);
-    for ty in 0..copy_h {
-        for tx in 0..copy_w {
-            let Some((x, y)) = placement.place(dst_x + tx, dst_y + ty) else {
-                continue;
-            };
-            let from = (ty as usize * copy_w as usize + tx as usize) * bpp;
-            let to = (y as usize * width + x as usize) * bpp;
-            output[to..to + bpp].copy_from_slice(&pixels[from..from + bpp]);
+    if copy_w == 0 || copy_h == 0 {
+        return Ok(());
+    }
+    // The tile lands on a rectangle of the output, which is filled a row at
+    // a time, so the writes run in order and the reads step through the
+    // tile's own small buffer.
+    let at = |c: [i64; 3], gx: u32, gy: u32| c[0] * i64::from(gx) + c[1] * i64::from(gy) + c[2];
+    let (far_x, far_y) = (dst_x + copy_w - 1, dst_y + copy_h - 1);
+    let xs = [at(placement.x, dst_x, dst_y), at(placement.x, far_x, far_y)];
+    let ys = [at(placement.y, dst_x, dst_y), at(placement.y, far_x, far_y)];
+    let x0 = xs[0].min(xs[1]).max(0);
+    let x1 = xs[0].max(xs[1]).min(i64::from(placement.width) - 1);
+    let y0 = ys[0].min(ys[1]).max(0);
+    let y1 = ys[0].max(ys[1]).min(i64::from(placement.height) - 1);
+    if x0 > x1 || y0 > y1 {
+        return Ok(());
+    }
+    // A turn's matrix is its own transpose's inverse, which takes an output
+    // pixel back to the grid sample it came from.
+    let [a, b, _] = placement.x;
+    let [d, e, _] = placement.y;
+    let source = |x: i64, y: i64| {
+        let (dx, dy) = (x - placement.x[2], y - placement.y[2]);
+        let (gx, gy) = (a * dx + d * dy, b * dx + e * dy);
+        (gy - i64::from(dst_y)) * i64::from(copy_w) + (gx - i64::from(dst_x))
+    };
+    // Each step right in the output moves `a` across and `b` down the tile.
+    let step = (b * i64::from(copy_w) + a) as isize;
+    for y in y0..=y1 {
+        let from = source(x0, y) as isize;
+        let row =
+            &mut output[(y as usize * width + x0 as usize) * bpp..][..(x1 - x0 + 1) as usize * bpp];
+        match bpp {
+            3 => copy_stepping::<3>(row, &pixels, from, step),
+            _ => copy_stepping::<4>(row, &pixels, from, step),
         }
     }
     Ok(())
+}
+
+/// Fills `row` with the `N`-byte pixels of `pixels` from pixel `from` on,
+/// moving `step` pixels between each. `N` is a constant so each copy is a
+/// few moves rather than a call.
+fn copy_stepping<const N: usize>(row: &mut [u8], pixels: &[u8], from: isize, step: isize) {
+    let mut from = from;
+    for pixel in row.as_chunks_mut::<N>().0 {
+        let f = from as usize * N;
+        pixel.copy_from_slice(&pixels[f..f + N]);
+        from += step;
+    }
 }
 
 /// Where a streamed grid's pixels go.
