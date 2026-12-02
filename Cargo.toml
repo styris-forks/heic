@@ -138,6 +138,7 @@ ultrahdr-core = { version = "0.6.0", git = "https://github.com/imazen/ultrahdr",
 image = { version = "0.25.10", default-features = false, optional = true }
 
 [dev-dependencies]
+rayon = "1.12.0"
 zenbench = "0.1.10"
 criterion = { version = "0.8.2", default-features = false, features = ["plotters", "cargo_bench_support"] }
 fast-ssim2 = { version = "0.8.2", features = ["imgref"] }
