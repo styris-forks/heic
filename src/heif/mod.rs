@@ -13,6 +13,7 @@ pub use boxes::{
     ImageSpatialExtents, ItemProperty, MasteringDisplayBox, Transform, UncompressedComponent,
     UncompressedConfig,
 };
+pub(crate) use parser::{ALPHA_URNS, DEPTH_URNS, is_xmp};
 pub use parser::{HeifContainer, Item, ItemType, parse};
 
 // Crate-internal access for the structural inventory (`crate::inventory`).

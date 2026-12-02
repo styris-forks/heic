@@ -663,38 +663,21 @@ impl ImageInfo {
             .primary_item()
             .ok_or_else(|| at!(ProbeError::Corrupt(HeicError::NoPrimaryImage)))?;
 
-        // Check for alpha auxiliary image
-        let has_alpha = !container
-            .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:1")
-            .is_empty()
-            || !container
-                .find_auxiliary_items(
-                    primary_item.id,
-                    "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
-                )
-                .is_empty();
+        let has_alpha = container
+            .auxiliary_of(primary_item.id, &heif::ALPHA_URNS)
+            .is_some();
 
         // Check for EXIF and XMP metadata
         let has_exif = container
             .item_infos
             .iter()
             .any(|i| i.item_type == FourCC(*b"Exif"));
-        let has_xmp = container.item_infos.iter().any(|i| {
-            i.item_type == FourCC(*b"mime")
-                && (i.content_type.contains("xmp") || i.content_type.contains("rdf+xml"))
-        });
+        let has_xmp = container.item_infos.iter().any(heif::is_xmp);
         let has_thumbnail = !container.find_thumbnails(primary_item.id).is_empty();
 
-        // Check for depth auxiliary image
-        let has_depth = !container
-            .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:2")
-            .is_empty()
-            || !container
-                .find_auxiliary_items(
-                    primary_item.id,
-                    "urn:mpeg:mpegB:cicp:systems:auxiliary:depth",
-                )
-                .is_empty();
+        let has_depth = container
+            .auxiliary_of(primary_item.id, &heif::DEPTH_URNS)
+            .is_some();
 
         // Check for HDR gain map. Either the Apple aux-item URN, OR a
         // `tmap` derived item (HEIF Amendment 1 / ISO 23008-12:2025) with
@@ -726,8 +709,8 @@ impl ImageInfo {
         let has_icc_profile = container.item_icc(primary_item.id).is_some();
 
         // Extract raw metadata bytes
-        let exif = Self::extract_exif_from_container(&container);
-        let xmp = Self::extract_xmp_from_container(&container);
+        let exif = container.exif().map(Cow::into_owned);
+        let xmp = container.xmp().map(Cow::into_owned);
         let icc_profile = container.item_icc(primary_item.id).map(<[u8]>::to_vec);
 
         // Try to get info from HEVC config (fast path for direct HEVC items)
@@ -902,44 +885,6 @@ impl ImageInfo {
             xmp,
             icc_profile,
         })
-    }
-
-    /// Extract EXIF TIFF bytes from a pre-parsed HEIF container.
-    fn extract_exif_from_container(container: &heif::HeifContainer<'_>) -> Option<Vec<u8>> {
-        for info in &container.item_infos {
-            if info.item_type != FourCC(*b"Exif") {
-                continue;
-            }
-            let Ok(exif_data) = container.get_item_data(info.item_id) else {
-                continue;
-            };
-            if exif_data.len() < 4 {
-                continue;
-            }
-            let tiff_offset =
-                u32::from_be_bytes([exif_data[0], exif_data[1], exif_data[2], exif_data[3]])
-                    as usize;
-            let tiff_start = 4 + tiff_offset;
-            if tiff_start < exif_data.len() {
-                return Some(exif_data[tiff_start..].to_vec());
-            }
-        }
-        None
-    }
-
-    /// Extract XMP XML bytes from a pre-parsed HEIF container.
-    fn extract_xmp_from_container(container: &heif::HeifContainer<'_>) -> Option<Vec<u8>> {
-        for info in &container.item_infos {
-            if info.item_type == FourCC(*b"mime")
-                && (info.content_type.contains("xmp")
-                    || info.content_type.contains("rdf+xml")
-                    || info.content_type == "application/rdf+xml")
-                && let Ok(xmp_data) = container.get_item_data(info.item_id)
-            {
-                return Some(xmp_data.into_owned());
-            }
-        }
-        None
     }
 
     /// Calculate the required output buffer size for a given pixel layout.

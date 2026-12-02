@@ -1374,15 +1374,9 @@ impl HeicStreamDecoder {
         if !primary_item.transforms.is_empty() {
             return Ok(None);
         }
-        let has_alpha = !container
-            .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:1")
-            .is_empty()
-            || !container
-                .find_auxiliary_items(
-                    primary_item.id,
-                    "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
-                )
-                .is_empty();
+        let has_alpha = container
+            .auxiliary_of(primary_item.id, &crate::heif::ALPHA_URNS)
+            .is_some();
         if has_alpha {
             return Ok(None);
         }
@@ -1855,13 +1849,13 @@ fn build_image_info_full(
         }
 
         // EXIF extraction
-        if let Some(exif) = extract_exif_from_container(container) {
-            info = info.with_exif(exif);
+        if let Some(exif) = container.exif() {
+            info = info.with_exif(exif.into_owned());
         }
 
         // XMP extraction
-        if let Some(xmp) = extract_xmp_from_container(container) {
-            info = info.with_xmp(xmp);
+        if let Some(xmp) = container.xmp() {
+            info = info.with_xmp(xmp.into_owned());
         }
 
         // Extract Content Light Level (cLLi) from primary item properties
@@ -1901,49 +1895,6 @@ fn build_image_info_full(
     info
 }
 
-/// Extract EXIF data from a pre-parsed HEIF container.
-fn extract_exif_from_container(
-    container: &crate::heif::HeifContainer<'_>,
-) -> Option<alloc::vec::Vec<u8>> {
-    use crate::heif::FourCC;
-    for item_info in &container.item_infos {
-        if item_info.item_type != FourCC(*b"Exif") {
-            continue;
-        }
-        let Ok(exif_data) = container.get_item_data(item_info.item_id) else {
-            continue;
-        };
-        if exif_data.len() < 4 {
-            continue;
-        }
-        let tiff_offset =
-            u32::from_be_bytes([exif_data[0], exif_data[1], exif_data[2], exif_data[3]]) as usize;
-        let tiff_start = 4 + tiff_offset;
-        if tiff_start < exif_data.len() {
-            return Some(exif_data[tiff_start..].to_vec());
-        }
-    }
-    None
-}
-
-/// Extract XMP data from a pre-parsed HEIF container.
-fn extract_xmp_from_container(
-    container: &crate::heif::HeifContainer<'_>,
-) -> Option<alloc::vec::Vec<u8>> {
-    use crate::heif::FourCC;
-    for item_info in &container.item_infos {
-        if item_info.item_type == FourCC(*b"mime")
-            && (item_info.content_type.contains("xmp")
-                || item_info.content_type.contains("rdf+xml")
-                || item_info.content_type == "application/rdf+xml")
-            && let Ok(xmp_data) = container.get_item_data(item_info.item_id)
-        {
-            return Some(xmp_data.into_owned());
-        }
-    }
-    None
-}
-
 /// Apple HDR gain-map parameters from the primary item's EXIF MakerNote
 /// headroom (`ultrahdr_core::{parse_exif_for_apple_hdr, from_apple_headroom}`).
 ///
@@ -1954,7 +1905,7 @@ fn extract_xmp_from_container(
 pub(crate) fn apple_gain_map_params(
     container: &crate::heif::HeifContainer<'_>,
 ) -> Option<zencodec::GainMapParams> {
-    let exif = extract_exif_from_container(container)?;
+    let exif = container.exif()?;
     let info = zenmeta::apple::parse_exif_for_apple_hdr(&exif)?;
     zenmeta::apple::from_apple_headroom(&info)
 }

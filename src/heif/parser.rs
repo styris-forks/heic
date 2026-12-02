@@ -33,6 +33,23 @@ const MAX_STRING_LENGTH: usize = 4_096;
 const MAX_NAL_UNIT_SIZE: usize = 16 * 1024 * 1024; // 16 MiB
 const MAX_ICC_PROFILE_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 
+/// The `auxC` types of an alpha image, in the order they're looked for.
+pub(crate) const ALPHA_URNS: [&str; 2] = [
+    "urn:mpeg:hevc:2015:auxid:1",
+    "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
+];
+/// The `auxC` types of a depth image, in the order they're looked for.
+pub(crate) const DEPTH_URNS: [&str; 2] = [
+    "urn:mpeg:hevc:2015:auxid:2",
+    "urn:mpeg:mpegB:cicp:systems:auxiliary:depth",
+];
+
+/// Whether an item is an XMP packet: a `mime` item with an XMP or RDF type.
+pub(crate) fn is_xmp(info: &ItemInfo) -> bool {
+    info.item_type == FourCC(*b"mime")
+        && (info.content_type.contains("xmp") || info.content_type.contains("rdf+xml"))
+}
+
 /// Parsed HEIF container
 #[derive(Debug)]
 pub struct HeifContainer<'a> {
@@ -468,6 +485,47 @@ impl<'a> HeifContainer<'a> {
         Ok(Cow::Owned(buf))
     }
 
+    /// The TIFF data of the first Exif item that has any, after the 4-byte
+    /// offset that leads it.
+    pub fn exif(&self) -> Option<Cow<'a, [u8]>> {
+        self.item_infos
+            .iter()
+            .filter(|i| i.item_type == FourCC(*b"Exif"))
+            .find_map(|info| {
+                let data = self.get_item_data(info.item_id).ok()?;
+                let offset = u32::from_be_bytes(data.get(..4)?.try_into().ok()?);
+                let start = usize::try_from(offset)
+                    .ok()?
+                    .checked_add(4)
+                    .filter(|&start| start < data.len())?;
+                Some(match data {
+                    Cow::Borrowed(b) => Cow::Borrowed(&b[start..]),
+                    Cow::Owned(mut v) => {
+                        v.drain(..start);
+                        Cow::Owned(v)
+                    }
+                })
+            })
+    }
+
+    /// The data of the first XMP item that can be read.
+    pub fn xmp(&self) -> Option<Cow<'a, [u8]>> {
+        self.item_infos
+            .iter()
+            .filter(|i| is_xmp(i))
+            .find_map(|i| self.get_item_data(i.item_id).ok())
+    }
+
+    /// The first auxiliary item of `target_item_id` whose type starts with
+    /// one of `urns`, trying them in order.
+    pub(crate) fn auxiliary_of(&self, target_item_id: u32, urns: &[&str]) -> Option<u32> {
+        urns.iter().find_map(|urn| {
+            self.find_auxiliary_items(target_item_id, urn)
+                .first()
+                .copied()
+        })
+    }
+
     /// Find auxiliary items that reference a given target item, filtered by aux type prefix.
     ///
     /// `auxl` references point FROM the auxiliary item TO the primary item.
@@ -547,10 +605,7 @@ impl<'a> HeifContainer<'a> {
             let Some(info) = self.info(r.from_item_id) else {
                 continue;
             };
-            if info.item_type != FourCC(*b"mime") {
-                continue;
-            }
-            if !info.content_type.contains("xmp") && !info.content_type.contains("rdf+xml") {
+            if !is_xmp(info) {
                 continue;
             }
             if let Ok(data) = self.get_item_data(r.from_item_id) {

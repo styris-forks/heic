@@ -432,19 +432,7 @@ pub(crate) fn decode_to_frame(
     check_stop(stop)?;
 
     // Try to decode alpha plane from auxiliary image.
-    let alpha_id = container
-        .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:1")
-        .first()
-        .copied()
-        .or_else(|| {
-            container
-                .find_auxiliary_items(
-                    primary_item.id,
-                    "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
-                )
-                .first()
-                .copied()
-        });
+    let alpha_id = container.auxiliary_of(primary_item.id, &heif::ALPHA_URNS);
     // The alpha image decodes while the frame and the plane it's copied into
     // are held. A broken one is left out, but a stop, a limit or running out
     // of memory ends the decode, rather than returning the image opaque.
@@ -1639,15 +1627,9 @@ pub(crate) fn try_decode_grid_streaming(
     }
 
     // Check for alpha auxiliary image
-    let has_alpha = !container
-        .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:1")
-        .is_empty()
-        || !container
-            .find_auxiliary_items(
-                primary_item.id,
-                "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
-            )
-            .is_empty();
+    let has_alpha = container
+        .auxiliary_of(primary_item.id, &heif::ALPHA_URNS)
+        .is_some();
     if has_alpha {
         return Ok(None);
     }
@@ -1829,15 +1811,9 @@ pub(crate) fn try_decode_grid_to_sink(
     }
 
     // Check for alpha auxiliary image
-    let has_alpha = !container
-        .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:1")
-        .is_empty()
-        || !container
-            .find_auxiliary_items(
-                primary_item.id,
-                "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
-            )
-            .is_empty();
+    let has_alpha = container
+        .auxiliary_of(primary_item.id, &heif::ALPHA_URNS)
+        .is_some();
     if has_alpha {
         return Ok(None);
     }
@@ -2427,34 +2403,7 @@ fn apply_clean_aperture(frame: &mut crate::hevc::DecodedFrame, clap: &CleanApert
 
 /// Extract EXIF TIFF data from HEIC container
 pub(crate) fn extract_exif<'a>(data: &'a [u8]) -> Result<Option<Cow<'a, [u8]>>> {
-    let container = heif::parse(data, &Unstoppable)?;
-
-    // Find Exif item(s)
-    for info in &container.item_infos {
-        if info.item_type != FourCC(*b"Exif") {
-            continue;
-        }
-        let Ok(exif_data) = container.get_item_data(info.item_id) else {
-            continue;
-        };
-        // HEIF EXIF format: 4 bytes big-endian offset to TIFF header, then data.
-        // The offset is from byte 4 (after the 4-byte offset field itself).
-        // Typically 0, meaning TIFF data starts at byte 4.
-        if exif_data.len() < 4 {
-            continue;
-        }
-        let tiff_offset =
-            u32::from_be_bytes([exif_data[0], exif_data[1], exif_data[2], exif_data[3]]) as usize;
-        let tiff_start = 4 + tiff_offset;
-        if tiff_start < exif_data.len() {
-            return Ok(Some(match exif_data {
-                Cow::Borrowed(b) => Cow::Borrowed(&b[tiff_start..]),
-                Cow::Owned(v) => Cow::Owned(v[tiff_start..].to_vec()),
-            }));
-        }
-    }
-
-    Ok(None)
+    Ok(heif::parse(data, &Unstoppable)?.exif())
 }
 
 /// Decode thumbnail image from HEIC container
@@ -2499,21 +2448,7 @@ pub(crate) fn decode_thumbnail(
 
 /// Extract XMP XML data from HEIC container
 pub(crate) fn extract_xmp<'a>(data: &'a [u8]) -> Result<Option<Cow<'a, [u8]>>> {
-    let container = heif::parse(data, &Unstoppable)?;
-
-    // Find mime items with XMP content type
-    for info in &container.item_infos {
-        if info.item_type == FourCC(*b"mime")
-            && (info.content_type.contains("xmp")
-                || info.content_type.contains("rdf+xml")
-                || info.content_type == "application/rdf+xml")
-            && let Ok(xmp_data) = container.get_item_data(info.item_id)
-        {
-            return Ok(Some(xmp_data));
-        }
-    }
-
-    Ok(None)
+    Ok(heif::parse(data, &Unstoppable)?.xmp())
 }
 
 /// List all auxiliary images linked to the primary item.
@@ -2549,15 +2484,9 @@ pub(crate) fn has_depth(data: &[u8]) -> Result<bool> {
         .primary_item()
         .ok_or_else(|| at!(HeicError::NoPrimaryImage))?;
 
-    let depth_ids = container.find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:2");
-    if !depth_ids.is_empty() {
-        return Ok(true);
-    }
-    let depth_ids = container.find_auxiliary_items(
-        primary_item.id,
-        "urn:mpeg:mpegB:cicp:systems:auxiliary:depth",
-    );
-    Ok(!depth_ids.is_empty())
+    Ok(container
+        .auxiliary_of(primary_item.id, &heif::DEPTH_URNS)
+        .is_some())
 }
 
 /// Decode the depth map auxiliary image.
@@ -2575,18 +2504,7 @@ pub(crate) fn decode_depth(
 
     // Find depth auxiliary item (try MPEG URN first, then CICP URN)
     let depth_id = container
-        .find_auxiliary_items(primary_item.id, "urn:mpeg:hevc:2015:auxid:2")
-        .first()
-        .copied()
-        .or_else(|| {
-            container
-                .find_auxiliary_items(
-                    primary_item.id,
-                    "urn:mpeg:mpegB:cicp:systems:auxiliary:depth",
-                )
-                .first()
-                .copied()
-        })
+        .auxiliary_of(primary_item.id, &heif::DEPTH_URNS)
         .ok_or_else(|| at!(HeicError::InvalidData("no depth auxiliary image found")))?;
 
     let depth_item = container

@@ -43,8 +43,8 @@ use zencodec::inventory::{
 
 use crate::error::{HeicError, check_stop};
 use crate::heif::{
-    self, BmffBox, BoxHeader, ColorInfo, FourCC, HeifContainer, ItemInfo, ItemLocation,
-    ItemProperty, ItemType,
+    self, ALPHA_URNS, BmffBox, BoxHeader, ColorInfo, DEPTH_URNS, FourCC, HeifContainer, ItemInfo,
+    ItemLocation, ItemProperty, ItemType, is_xmp,
 };
 
 /// Containers nested deeper than this are reported whole, not walked.
@@ -57,14 +57,6 @@ const MAX_NOTES: usize = 24;
 const NOT_WALKED: &str = "coded-unit framing inside is not walked: bytes after the last NAL/OBU unit are not distinguished";
 
 const APPLE_GAIN_MAP_URN: &str = "urn:com:apple:photo:2020:aux:hdrgainmap";
-const ALPHA_URNS: [&str; 2] = [
-    "urn:mpeg:hevc:2015:auxid:1",
-    "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha",
-];
-const DEPTH_URNS: [&str; 2] = [
-    "urn:mpeg:hevc:2015:auxid:2",
-    "urn:mpeg:mpegB:cicp:systems:auxiliary:depth",
-];
 
 /// The parts of the job's configuration that change what the decode reads.
 #[derive(Clone, Copy, Debug)]
@@ -1741,9 +1733,7 @@ impl Model {
         );
 
         // decode.rs `decode_to_frame`: the first alpha auxiliary item.
-        let alpha = ALPHA_URNS
-            .iter()
-            .find_map(|urn| c.find_auxiliary_items(pid, urn).first().copied());
+        let alpha = c.auxiliary_of(pid, &ALPHA_URNS);
         if let Some(a) = alpha
             && let Some(item) = c.get_item(a)
         {
@@ -1889,9 +1879,7 @@ impl Model {
         }
 
         // Depth: decode.rs `decode_depth`, codec.rs `decode_inner`.
-        let depth = DEPTH_URNS
-            .iter()
-            .find_map(|urn| c.find_auxiliary_items(pid, urn).first().copied());
+        let depth = c.auxiliary_of(pid, &DEPTH_URNS);
         if let Some(d) = depth {
             if opts.decode_depth {
                 m.visit_image(
@@ -1934,7 +1922,7 @@ impl Model {
             );
         }
 
-        // codec.rs `extract_exif_from_container`: the first usable Exif item,
+        // parser.rs `HeifContainer::exif`: the first usable Exif item,
         // whatever it describes.
         if let Some(id) = exif_item(c) {
             if opts.keep_exif {
@@ -1956,7 +1944,7 @@ impl Model {
                 m.set_item(id, Disposition::Dropped, "EXIF removed by the DecodePolicy");
             }
         }
-        // Exif items `extract_exif_from_container` cannot use.
+        // Exif items `HeifContainer::exif` cannot use.
         for info in c
             .item_infos
             .iter()
@@ -1970,7 +1958,7 @@ impl Model {
                 );
             }
         }
-        // codec.rs `extract_xmp_from_container`: the first XMP mime item.
+        // parser.rs `HeifContainer::xmp`: the first XMP mime item.
         if let Some(id) = xmp_item(c) {
             let (d, why) = if opts.keep_xmp {
                 (
@@ -2410,7 +2398,7 @@ fn prop_use(
     }
 }
 
-/// codec.rs `extract_exif_from_container`, returning the item it picks.
+/// parser.rs `HeifContainer::exif`, returning the item it picks.
 fn exif_item(c: &HeifContainer<'_>) -> Option<u32> {
     c.item_infos
         .iter()
@@ -2418,7 +2406,7 @@ fn exif_item(c: &HeifContainer<'_>) -> Option<u32> {
         .map(|i| i.item_id)
 }
 
-/// Whether `extract_exif_from_container` can use this Exif item: its data
+/// Whether `HeifContainer::exif` can use this Exif item: its data
 /// resolves and its 4-byte TIFF-header offset points inside it.
 fn exif_usable(c: &HeifContainer<'_>, id: u32) -> bool {
     let Ok(data) = c.get_item_data(id) else {
@@ -2431,12 +2419,7 @@ fn exif_usable(c: &HeifContainer<'_>, id: u32) -> bool {
     4usize.saturating_add(tiff_offset) < data.len()
 }
 
-fn is_xmp(info: &ItemInfo) -> bool {
-    info.item_type == FourCC(*b"mime")
-        && (info.content_type.contains("xmp") || info.content_type.contains("rdf+xml"))
-}
-
-/// codec.rs `extract_xmp_from_container`, returning the item it picks.
+/// parser.rs `HeifContainer::xmp`, returning the item it picks.
 fn xmp_item(c: &HeifContainer<'_>) -> Option<u32> {
     c.item_infos
         .iter()
@@ -3513,7 +3496,7 @@ impl Walker<'_> {
                 }
             } else {
                 match (typ.as_ref(), disp) {
-                    // codec.rs `extract_exif_from_container` reports the
+                    // parser.rs `HeifContainer::exif` reports the
                     // bytes from 4 + offset on.
                     (Some(b"Exif"), Disposition::Metadata(kind)) => {
                         let d = self.item_bytes(&spans);
@@ -3542,7 +3525,7 @@ impl Walker<'_> {
                             }
                         }
                     }
-                    // codec.rs `extract_xmp_from_container` and decode.rs
+                    // parser.rs `HeifContainer::xmp` and decode.rs
                     // `decode_gain_map` hand over the whole item.
                     (Some(b"mime"), Disposition::Metadata(_)) => {
                         let d = self.item_bytes(&spans);
