@@ -827,6 +827,10 @@ fn decode_iovl(
 
     // Check canvas dimensions against limits
     limits.check_dimensions(canvas_width, canvas_height)?;
+    // Nothing could be drawn, so no tile is decoded.
+    if canvas_width == 0 || canvas_height == 0 {
+        return Err(at!(HeicError::InvalidData("Overlay canvas is empty")));
+    }
 
     // Read per-tile offsets. Small bounded scratch (one entry per dimg tile,
     // and the tile count is bounded by the resource limits), so the per-site
@@ -925,6 +929,13 @@ fn decode_iovl(
     output.cb_plane.fill((fill_cb as u16) << bd_shift);
     output.cr_plane.fill((fill_cr as u16) << bd_shift);
 
+    // Every listing is decoded, even of the same image, so the tiles may hold
+    // at most four canvases of pixels between them. Real overlays hold about
+    // one, and a file listing one image thousands of times over the same
+    // spot would otherwise take hours.
+    let most = u64::from(canvas_width) * u64::from(canvas_height) * 4;
+    let mut decoded = 0u64;
+
     // Composite tiles, treating tile 0 specially so we don't decode it twice.
     let mut decoded_first: Option<Frame> = Some(first_tile);
     for (idx, &tile_id) in tile_ids.iter().enumerate() {
@@ -945,6 +956,12 @@ fn decode_iovl(
                 max_threads,
             )?
         };
+        decoded += u64::from(tile_frame.cropped_width()) * u64::from(tile_frame.cropped_height());
+        if decoded > most {
+            return Err(at!(HeicError::LimitExceeded(
+                "overlay tiles hold more than four canvases of pixels"
+            )));
+        }
 
         let (off_x, off_y) = offsets[idx];
         // A negative offset places the tile partially off the top/left of the

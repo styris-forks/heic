@@ -1752,3 +1752,64 @@ fn threads_never_change_whether_a_grid_fits() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// An overlay that lists the same image many times over one spot decodes
+/// it each time, so its tiles together are refused past four times its
+/// canvas, rather than decoding `example.heic`'s frame 200 times from a
+/// file holding it once.
+#[test]
+fn an_overlay_decodes_at_most_four_canvases_of_tiles() {
+    let _s = serial();
+    let t = Tile::new();
+    let mut f = Heif {
+        primary: 1,
+        ..Default::default()
+    };
+    let config = f.prop(hvcc(&t.config, &t.nals()));
+    let size = f.prop(ispe(t.width, t.height));
+    let canvas = f.prop(ispe(t.width, t.height));
+    let listings = 200;
+    let desc = f.blob(overlay_descriptor(
+        t.width,
+        t.height,
+        &vec![(0, 0); listings],
+    ));
+    f.item(1, b"iovl", vec![desc], vec![canvas]);
+    let data = f.blob(t.data.clone());
+    f.item(2, b"hvc1", vec![data], vec![config, size]);
+    f.refs.push((*b"dimg", 1, vec![2; listings]));
+    let file = f.build();
+    let start = std::time::Instant::now();
+    let out = describe(&decode_yuv(&file, &Limits::default()));
+    let took = start.elapsed();
+    assert!(
+        out.contains("limit exceeded"),
+        "{listings} listings of one image: {out} after {took:?}"
+    );
+}
+
+/// An overlay with an empty canvas is refused before any of its tiles is
+/// decoded, rather than decoding them all to draw none.
+#[test]
+fn an_overlay_with_an_empty_canvas_decodes_nothing() {
+    let _s = serial();
+    let t = Tile::new();
+    let mut f = Heif {
+        primary: 1,
+        ..Default::default()
+    };
+    let config = f.prop(hvcc(&t.config, &t.nals()));
+    let size = f.prop(ispe(t.width, t.height));
+    let desc = f.blob(overlay_descriptor(0, 0, &[(0, 0); 3]));
+    f.item(1, b"iovl", vec![desc], vec![]);
+    let data = f.blob(t.data.clone());
+    f.item(2, b"hvc1", vec![data], vec![config, size]);
+    f.refs.push((*b"dimg", 1, vec![2; 3]));
+    let file = f.build();
+    let (out, peak) = measure(|| describe(&decode_yuv(&file, &Limits::default())));
+    assert!(
+        out.contains("invalid") && peak < MIB,
+        "an empty canvas: {out}, peak {}",
+        mib(peak)
+    );
+}
