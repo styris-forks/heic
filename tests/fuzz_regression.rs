@@ -46,7 +46,7 @@ use regress::RegressionSuite;
 /// Pinned, not a floor-of-convenience: if a seed is deleted or a subdirectory
 /// stops being scanned, this test fails and says how many went missing. Bump
 /// it in the same commit that adds seeds.
-const TRACKED_SEEDS: usize = 36;
+const TRACKED_SEEDS: usize = 37;
 
 fn regression_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regression")

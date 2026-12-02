@@ -18,6 +18,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ### Fixed
 
+- A PPS whose `log2_parallel_merge_level_minus2` is over 4 is refused, as the merge level can't exceed the largest CTB (2^6). It was cast to `u8` unchecked and used as a shift, which overflowed for values of 30 or more: a panic in debug builds and wrong merge candidates in release. Found with `fuzz_hevc_video`. Seed: `fuzz/regression/crash-video-parallel-merge-level-shift`.
+
 - `VideoDecoder` refuses a non-IDR slice whose SPS has no short-term reference picture sets, where it indexed the first of an empty list and panicked. Found with `fuzz_hevc_video`. The fuzz regression suite now replays every seed through `VideoDecoder` too. Seed: `fuzz/regression/crash-video-empty-short-term-rps`.
 
 - `VideoDecoder` predicts 4:2:2 and 4:4:4 chroma in buffers as large as luma's. They held 1,024 samples, enough only for a 64×64 block's 4:2:0 chroma, so a valid x265 stream of a flat colour in 4:2:2 or 4:4:4 panicked on its first P frame. Found with `fuzz_hevc_video`. Still images were unaffected. Test: `inter_frames_decode_in_every_chroma_format`, with the streams in `testdata/video/`.

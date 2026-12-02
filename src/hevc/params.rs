@@ -1144,7 +1144,17 @@ pub fn parse_pps(data: &[u8]) -> Result<Pps> {
     };
 
     let lists_modification_present_flag = reader.read_bit()? != 0;
-    let log2_parallel_merge_level_minus2 = reader.read_ue()? as u8;
+    // Log2ParMrgLevel is at most CtbLog2SizeY, which is at most 6 (7.4.3.3.1)
+    let log2_parallel_merge_level_minus2 = reader.read_ue()?;
+    if log2_parallel_merge_level_minus2 > 4 {
+        return Err(at!(HevcError::InvalidParameterSet {
+            kind: "PPS",
+            msg: alloc::format!(
+                "log2_parallel_merge_level_minus2={log2_parallel_merge_level_minus2} exceeds 4"
+            ),
+        }));
+    }
+    let log2_parallel_merge_level_minus2 = log2_parallel_merge_level_minus2 as u8;
     let slice_segment_header_extension_present_flag = reader.read_bit()? != 0;
 
     Ok(Pps {
