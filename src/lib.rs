@@ -1487,6 +1487,7 @@ impl<'a> DecodeRequest<'a> {
         }
         let frame = self.frame(limits)?;
         self.check_output(limits, &frame)?;
+        error::check_stop(self.stop.unwrap_or(&Unstoppable))?;
         let (data, charge) = decode::to_layout(&frame, self.layout, limits)?.into_parts();
         let output = DecodeOutput {
             data,
@@ -1568,6 +1569,7 @@ impl<'a> DecodeRequest<'a> {
             }));
         }
 
+        error::check_stop(self.stop.unwrap_or(&Unstoppable))?;
         decode::write_layout(&frame, self.layout, output);
         Ok((width, height))
     }
@@ -1616,6 +1618,7 @@ impl<'a> DecodeRequest<'a> {
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(self.layout.bytes_per_pixel()))
             .ok_or_else(|| at!(HeicError::LimitExceeded("output size overflows usize")))?;
+        error::check_stop(self.stop.unwrap_or(&Unstoppable))?;
         let buf = sink.try_demand(0, height, min_bytes)?;
         if buf.len() < min_bytes {
             return Err(at!(HeicError::BufferTooSmall {

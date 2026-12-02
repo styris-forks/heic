@@ -37,3 +37,10 @@ third-party license applies.
 `color=c=0x406080` in each chroma format, coded by x265 as an I frame then three P frames
 (`-x265-params keyint=4:bframes=0:ctu=64`), so their P frames are 64x64 blocks copied from the I
 frame. No third-party license applies.
+
+### `stop/`
+
+`frame-4096.heic` is a 4096x4096 intra still of ffmpeg's `testsrc2`, coded by x265 with SAO
+(`-x265-params keyint=1:sao=1:crf=48`), put in a HEIF of its own with the frame as one `hvc1`
+item. `frame-4096-rotated.heic` is the same with an `irot` of 90 degrees. No third-party license
+applies.

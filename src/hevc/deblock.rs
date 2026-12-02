@@ -350,7 +350,8 @@ pub fn apply_deblocking_filter(
     cb_qp_offset: i32,
     cr_qp_offset: i32,
     inter_ctx: Option<&InterDeblockCtx<'_>>,
-) {
+    stop: &dyn enough::Stop,
+) -> super::Result<()> {
     let width = frame.width;
     let height = frame.height;
 
@@ -362,6 +363,9 @@ pub fn apply_deblocking_filter(
     // Process at 8-sample intervals in x, 4-sample intervals in y
     let mut x = 8u32;
     while x < width {
+        if x % 512 == 8 {
+            super::check_stop(stop)?;
+        }
         let mut y = 0u32;
         while y < height {
             let bx = x / 4;
@@ -396,6 +400,9 @@ pub fn apply_deblocking_filter(
     // Process at 4-sample intervals in x, 8-sample intervals in y
     let mut y = 8u32;
     while y < height {
+        if y % 512 == 8 {
+            super::check_stop(stop)?;
+        }
         let mut x = 0u32;
         while x < width {
             let bx = x / 4;
@@ -436,8 +443,10 @@ pub fn apply_deblocking_filter(
 
     // Chroma deblocking (only at bS=2 boundaries)
     if frame.chroma_format > 0 {
+        super::check_stop(stop)?;
         apply_chroma_deblocking(frame, tc_offset, cb_qp_offset, cr_qp_offset, &inter_ctx);
     }
+    Ok(())
 }
 
 /// Filter a single luma edge (4 samples along the edge)

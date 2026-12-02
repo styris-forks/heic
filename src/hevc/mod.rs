@@ -67,13 +67,21 @@ pub fn decode_with_config(config: &HevcDecoderConfig, image_data: &[u8]) -> Resu
     decode_with_config_stop(config, image_data, &enough::Unstoppable)
 }
 
+/// Checks `stop` in the steps that run over a whole picture, such as the
+/// loop filters, between the CTU loop's own checks.
+pub(crate) fn check_stop(stop: &dyn enough::Stop) -> Result<()> {
+    stop.check()
+        .map_err(|reason| at!(HevcError::Cancelled(reason)))
+}
+
 /// Same as [`decode_with_config`], but checks `stop` for cancellation.
 ///
-/// `stop` is observed both at tile entry (here) and *periodically inside the
-/// per-CTU decode loop* (every 256 CTUs, the internal `STOP_CHECK_CTU_INTERVAL`,
-/// checked in the slice decode loop). That second check is what lets a single
-/// large intra frame (e.g. a 16384×16384 one-tile image) be cancelled
-/// mid-frame, instead of only between tiles of a grid.
+/// `stop` is observed at tile entry (here), *periodically inside the per-CTU
+/// decode loop* (every 256 CTUs, the internal `STOP_CHECK_CTU_INTERVAL`,
+/// checked in the slice decode loop), and every 64 rows or columns of the
+/// loop filters. That is what lets a single large intra frame (e.g. a
+/// 16384×16384 one-tile image) be cancelled mid-frame, instead of only
+/// between tiles of a grid.
 pub fn decode_with_config_stop(
     config: &HevcDecoderConfig,
     image_data: &[u8],
@@ -628,10 +636,17 @@ impl VideoDecoder {
                     lf.cb_qp_offset,
                     lf.cr_qp_offset,
                     inter_ctx.as_ref(),
-                );
+                    &enough::Unstoppable,
+                )?;
             }
             if lf.sao_luma || lf.sao_chroma {
-                sao::apply_sao(&mut pic.frame, &maps.sao_map, lf.ctb_size, &Budget::NONE)?;
+                sao::apply_sao(
+                    &mut pic.frame,
+                    &maps.sao_map,
+                    lf.ctb_size,
+                    &Budget::NONE,
+                    &enough::Unstoppable,
+                )?;
             }
         }
 
@@ -1056,6 +1071,7 @@ fn apply_loop_filters(
     ctx: &ctu::SliceContext<'_>,
     frame: &mut DecodedFrame,
     budget: &Budget,
+    stop: &dyn enough::Stop,
 ) -> Result<()> {
     if !slice_header.slice_deblocking_filter_disabled_flag {
         let beta_offset = slice_header.slice_beta_offset_div2 as i32 * 2;
@@ -1082,10 +1098,11 @@ fn apply_loop_filters(
             cb_qp_offset,
             cr_qp_offset,
             inter_ctx.as_ref(),
-        );
+            stop,
+        )?;
     }
     if slice_header.slice_sao_luma_flag || slice_header.slice_sao_chroma_flag {
-        sao::apply_sao(frame, &ctx.sao_map, sps.ctb_size(), budget)?;
+        sao::apply_sao(frame, &ctx.sao_map, sps.ctb_size(), budget, stop)?;
     }
     Ok(())
 }
@@ -1129,7 +1146,7 @@ fn decode_slice(
     )?);
     let decoded_to = ctx.decode_slice(frame, stop, resume_at)?;
 
-    apply_loop_filters(&slice_header, sps, pps, &ctx, frame, budget)?;
+    apply_loop_filters(&slice_header, sps, pps, &ctx, frame, budget, stop)?;
     Ok(decoded_to)
 }
 

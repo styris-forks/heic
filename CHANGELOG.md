@@ -18,6 +18,8 @@ All notable changes to the `heic` crate are documented in this file. Format foll
 
 ### Fixed
 
+- A decode checks its `Stop` throughout the steps after the CTU loop: every 64 rows or columns of deblocking, every CTB row of SAO, every 64 rows of a rotation or mirror, every row of the alpha plane, and before converting to RGB. Those steps ran with no check at all, so a decode cancelled after its CTU loop ran on to the end: an 8192×8192 frame returned up to 371 ms after its `Stop` fired, and 991 ms rotated, about four times that at 16,384². It now returns within about 35 ms either way. Test: `every_step_checks_the_stop`, with frames in `testdata/stop/`.
+
 - `VideoDecoder` treats a reference or collocated picture whose size, chroma format or depth differs from the current SPS as missing. A stream that changed them without an IRAP had pictures predicted from ones of another shape, and a monochrome reference for a 4:2:0 picture made chroma motion compensation clamp to a range of -1 and panic. Found with `fuzz_hevc_video`. Seed: `fuzz/regression/crash-video-reference-of-another-format`.
 
 - A PPS whose `log2_parallel_merge_level_minus2` is over 4 is refused, as the merge level can't exceed the largest CTB (2^6). It was cast to `u8` unchecked and used as a shift, which overflowed for values of 30 or more: a panic in debug builds and wrong merge candidates in release. Found with `fuzz_hevc_video`. Seed: `fuzz/regression/crash-video-parallel-merge-level-shift`.

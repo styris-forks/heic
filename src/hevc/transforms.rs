@@ -34,12 +34,15 @@ impl Turn {
     }
 
     /// `plane`, `w`×`h`, turned into a new plane. A sample whose source is
-    /// past the end of `plane` is zero.
-    fn plane(self, plane: &[u16], w: u32, h: u32) -> Result<Vec<u16>> {
+    /// past the end of `plane` is zero. `stop` is checked every 64 rows.
+    fn plane(self, plane: &[u16], w: u32, h: u32, stop: &dyn enough::Stop) -> Result<Vec<u16>> {
         let (nw, nh) = self.size(w, h);
         let (w, h, nw, nh) = (w as usize, h as usize, nw as usize, nh as usize);
         let mut out = try_vec![0u16; nw * nh].map_err(|_| at!(HevcError::AllocationFailed))?;
         for dy in 0..nh {
+            if dy % 64 == 0 {
+                super::check_stop(stop)?;
+            }
             let row = &mut out[dy * nw..(dy + 1) * nw];
             for (dx, sample) in row.iter_mut().enumerate() {
                 let source = match self {
@@ -58,21 +61,22 @@ impl Turn {
     }
 
     /// Turns `frame` a plane at a time, so it's never held twice, and drops
-    /// the per-block maps only the decoder uses.
-    pub(crate) fn apply(self, frame: &mut DecodedFrame) -> Result<()> {
+    /// the per-block maps only the decoder uses. `stop` is checked as each plane
+    /// turns.
+    pub(crate) fn apply(self, frame: &mut DecodedFrame, stop: &dyn enough::Stop) -> Result<()> {
         let (w, h) = (frame.width, frame.height);
         let (cw, ch) = frame.chroma_dims();
         frame.deblock_flags = Vec::new();
         frame.deblock_stride = 0;
         frame.qp_map = Vec::new();
-        frame.y_plane = self.plane(&frame.y_plane, w, h)?;
+        frame.y_plane = self.plane(&frame.y_plane, w, h, stop)?;
         if let Some(alpha) = &frame.alpha_plane {
-            let turned = self.plane(alpha, w, h)?;
+            let turned = self.plane(alpha, w, h, stop)?;
             frame.alpha_plane = Some(turned);
         }
         if cw > 0 && ch > 0 {
-            frame.cb_plane = self.plane(&frame.cb_plane, cw, ch)?;
-            frame.cr_plane = self.plane(&frame.cr_plane, cw, ch)?;
+            frame.cb_plane = self.plane(&frame.cb_plane, cw, ch, stop)?;
+            frame.cr_plane = self.plane(&frame.cr_plane, cw, ch, stop)?;
         } else {
             frame.cb_plane = Vec::new();
             frame.cr_plane = Vec::new();
@@ -139,7 +143,7 @@ mod tests {
     fn turned(f: &DecodedFrame, turns: &[Turn]) -> DecodedFrame {
         let mut f = f.clone();
         for turn in turns {
-            turn.apply(&mut f).unwrap();
+            turn.apply(&mut f, &enough::Unstoppable).unwrap();
         }
         f
     }

@@ -90,6 +90,7 @@ pub fn apply_sao(
     sao_map: &SaoMap,
     ctb_size: u32,
     budget: &crate::budget::Budget,
+    stop: &dyn enough::Stop,
 ) -> super::Result<()> {
     let width = frame.width;
     let height = frame.height;
@@ -143,6 +144,7 @@ pub fn apply_sao(
 
     // Process each CTB
     for ctb_y in 0..sao_map.height_ctbs {
+        super::check_stop(stop)?;
         for ctb_x in 0..sao_map.width_ctbs {
             let sao = sao_map.get(ctb_x, ctb_y);
             let ctb_x_px = ctb_x * ctb_size;

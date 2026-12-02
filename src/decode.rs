@@ -594,7 +594,9 @@ fn decode_item(
         let plane = largest_plane_bytes(&frame);
         limits.check_memory(held_bytes(&frame).saturating_add(plane))?;
         let _turning = limits.budget.charge(plane)?;
-        turn.apply(&mut frame).map_err(crate::error::hevc_at).at()?;
+        turn.apply(&mut frame, stop)
+            .map_err(crate::error::hevc_at)
+            .at()?;
     }
 
     Ok(frame)
@@ -2179,6 +2181,7 @@ fn decode_alpha_plane(
         let x_start = alpha_frame.crop_left;
         let stride = alpha_frame.width as usize;
         for y in 0..primary_h {
+            check_stop(stop)?;
             for x in 0..primary_w {
                 let src_idx =
                     (y_start as usize + y as usize) * stride + (x_start as usize + x as usize);
@@ -2188,6 +2191,7 @@ fn decode_alpha_plane(
     } else {
         // Different dimensions — bilinear resize
         for dy in 0..primary_h {
+            check_stop(stop)?;
             for dx in 0..primary_w {
                 let sx = (dx as f64) * (alpha_w as f64 - 1.0) / (primary_w as f64 - 1.0).max(1.0);
                 let sy = (dy as f64) * (alpha_h as f64 - 1.0) / (primary_h as f64 - 1.0).max(1.0);

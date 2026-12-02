@@ -882,11 +882,12 @@ fn cancellation_aborts_single_image_decode() {
 /// `decode_tiles_parallel`; `with_max_threads(1)` selects its sequential arm so
 /// the poll order is deterministic. Measured on this fixture: the container
 /// phase performs 36 polls (39 before `decode` streamed grids), and each
-/// tile then adds exactly two — the
-/// slice-entry `should_stop()` in `hevc::decode_with_config_stop` plus the
-/// CTU-0 poll (one 48x48 tile is a single CTB block, so the
-/// `STOP_CHECK_CTU_INTERVAL` counter fires once). Before the fix the whole
-/// decode consumed the container phase alone; now it consumes 44.
+/// tile then adds exactly seven: the slice-entry `should_stop()` in
+/// `hevc::decode_with_config_stop`, the CTU-0 poll (one 48x48 tile is a
+/// single CTB block, so the `STOP_CHECK_CTU_INTERVAL` counter fires once),
+/// and five from the loop filters, which check every 64 rows or columns of
+/// deblocking and every CTB row of SAO. Before the fix the whole decode
+/// consumed the container phase alone; now it consumes 64.
 ///
 /// Budgeting exactly the container phase therefore separates the two states:
 /// with tiles polling it must cancel, and without them it would finish. Both
@@ -900,8 +901,8 @@ fn parallel_grid_tiles_decode_under_the_callers_stop() {
     const CONTAINER_PHASE_POLLS: u32 = 36;
     /// `features/grid.heic` is a 2x2 grid.
     const TILES: u32 = 4;
-    /// Slice-entry `should_stop()` + the CTU-0 poll, per tile.
-    const PER_TILE_POLLS: u32 = 2;
+    /// Slice entry, the CTU-0 poll and the loop filters' polls, per tile.
+    const PER_TILE_POLLS: u32 = 7;
 
     let Some(data) = read_fixture("features/grid.heic") else {
         return;
@@ -935,9 +936,9 @@ fn parallel_grid_tiles_decode_under_the_callers_stop() {
         ),
     }
 
-    // ...and exactly two more polls per tile is enough, which pins the per-tile
-    // cost from the other side: if a tile polled only once, or three times,
-    // this arm would flip.
+    // ...and exactly seven more polls per tile is enough, which pins the per-tile
+    // cost from the other side: if a tile polled six times, or eight, this arm
+    // would flip.
     let total = CONTAINER_PHASE_POLLS + TILES * PER_TILE_POLLS;
     let stop = StopAfter::new(total);
     let out = decode_with(&stop).expect("the full budget must decode the grid");
